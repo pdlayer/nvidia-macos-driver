@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Fork changes (pdlayer, 2026-12-20)
+
+#### NVRM and NVRMFB
+- NVRM: gate verbose `NVRM-xnu:` chat diagnostics behind `nv_xnu_chat()`, and limit page-allocation quarantine/watch tracking to `nv_diag_on()`; freed pages are released directly outside diagnostics instead of being queued.
+- NVRM: coalesce contiguous physical-segment runs in `nv_alloc_pages()` and use a single-segment fast path for contiguous allocations.
+- NVRMFB: keep the full override EDID for NVKMS while publishing a CEA-861-stripped derivative to macOS (IODisplayEDID/DDC) when an EDID override is active, avoiding CoreDisplay's TV/underscan classification (`nvfbceadrop=0` disables the split).
+- NVRMFB: map the USER aperture lazily in `kapiInit()` only after the kernel aperture fails verification, and unmap it in `stop()`.
+- NVRMFB: release `NVRMDisplayGate` while zeroing/probing a new BAR1 allocation, re-acquire it before publishing, and remove the reserved hole on probe or allocation-table failure.
+- NVRMFB: derive a unique EDID serial number for twin displays and refactor the Mac-visible EDID path through `deriveMacEdid()`.
+
+#### NVMTL Metal plugin
+- Import cache: account imports in NVRMFB's rounded BAR1 grant classes, track total/pending/uncached bytes, trim idle entries to the cache budget, reap idle entries on a timer, and enforce a per-process cap (`NVMTL_SURF_IMPORT_CAP_MB`) with WindowServer exempt.
+- WindowServer: add the private-image read-only path (`NVMTL_WS_PRIVATE_NEW`) and strongly kept private backing cache (`NVMTL_WS_PRIVATE_KEEP_MB`, `NVMTL_WS_PRIVATE_KEEP_MS`) to avoid repeated family imports for untagged sampled surfaces.
+- Surface imports: add the BAR1 budget gate with a compositor reserve (`NVMTL_SURF_IMPORT_WS_RESERVE_MB`, `NVMTL_NO_SURF_BUDGET`) and the optional kernel-budget clamp (`NVMTL_KERNEL_BUDGET`, `NVMTL_NO_KERNEL_BUDGET`).
+- Buffer parking and pools: cap parked BAR1 buffers (`NVMTL_BUFPARK_BAR1_BYTES`, `NVMTL_BUFPARK_BAR1_MAX1`), expire parked buffers by age, drain parked BAR1 buffers and empty VRAM pool blocks under BAR1 pressure, and keep at most one empty VRAM pool block (`NVMTL_VPOOL_KEEP`).
+- Uploads and sync: defer WindowServer imported-page surface uploads (`NVMTL_WS_DEFER`) with lease tracking and upload barriers; add `nvmtl_vk_image_write_mips()` for packed multi-mip uploads; order fragment and compute shader reads after transfers; cache texture-buffer views and dummy/page device addresses.
+- Diagnostics and scheduling: fix `NVMTL_PROCESS_ENV` re-checking after config load, use a hash table for the memory-size history, and run the WindowServer execution queue at user-interactive QoS.
+- Tests: extend `tools/test_import_cache.c`; add tests for BAR1 buffer-park policy, NVRMFB BAR1 fixes, NVRM quarantine diagnostics, and WindowServer execution QoS.
+
+#### NVK Metal WSI
+- Add a direct IOSurface presentation path for NVK: a dedicated present worker waits for the frame fence before acquiring a drawable, drops superseded frames in non-FIFO modes, caches imported IOSurface buffers, copies frames through the Copy Engine, propagates surface dirtiness/VRAM tags, and retains the existing blit fallback and present-thread lifecycle.
+
+#### Translator
+- Add scalar-struct-to-vector load lowering so vector loads through pointers to scalar-field structs become per-field extracts, bitcasts, and vectors; add `scalar_struct_vector_load.rs`.
+- Cache frequently checked translator environment flags (`NVMTL_DEVHANDLE_TRACE`, `NVMTL_NO_HALF_WORDS`, `NVMTL_NO_CONST_NONWRITABLE`, `NVMTL_NO_AIR_ALIGN`) with `OnceLock`.
+
 ### Changed
 - Metal through ANGLE is turned on for every Chromium-based browser, Electron app and CEF host, and any app that ships ANGLE itself, found by what the app bundle holds (Chromium's GPU helper app, or ANGLE's own library) instead of by a list of app names. Opera, Arc, Vivaldi and any other Chromium-based app are covered without being named. `NVMTL_ANGLE_METAL=1` and `=0` still override it.
 

@@ -239,6 +239,42 @@ static NvBool nvrmDynamicDisplayInfo(struct NvKmsKapiFunctionsTable *kms, struct
     if (!kms->getDynamicDisplayInfo(dev, dd)) { IOLog("NVRM-fb: edid override for display 0x%x: NVKMS refused it\n", h); return NV_FALSE; }
     return NV_TRUE;
 }
+// CoreDisplay's LookExtensions sets its internal TV flag (0x1d5) when the macOS-visible EDID carries a CEA-861
+// extension block (tag 0x02), and every mode is then marked television/underscanned (black border on desktop panels).
+// DisplayID extensions (tag 0x70) do not trigger it. When an EDID override is in use, NVKMS keeps the full override
+// (the CEA block carries the high-refresh DTDs it validates and offers), while macOS is handed a derivative with the
+// CEA block(s) removed. Boot-arg nvfbceadrop=0 turns the split off. Issue #709.
+static bool nvrmEdidCeaDropWanted()
+{
+    static int wanted = -1;
+    if (wanted < 0) {
+        uint32_t arg = 1;
+        if (!PE_parse_boot_argn("nvfbceadrop", &arg, sizeof arg)) arg = 1;
+        wanted = arg ? 1 : 0;
+    }
+    return wanted == 1;
+}
+static bool nvrmEdidStripCea(const NvU8 *src, NvU32 size, NvU8 *out, NvU16 *outSize)
+{
+    if (!src || !out || size < 128 || (size & 127)) return false;
+    const unsigned ext = src[126];
+    if (!ext || (ext + 1u) * 128u > size) return false;
+    nvu_copy(out, src, 128);
+    unsigned kept = 0;
+    for (unsigned b = 1; b <= ext; b++) {
+        const NvU8 *blk = src + b * 128;
+        if (blk[0] == 0x02) continue;   // CEA-861 extension
+        nvu_copy(out + (1 + kept) * 128, blk, 128);
+        kept++;
+    }
+    if (kept == ext) return false;      // no CEA block: hand the EDID over unchanged
+    out[126] = (NvU8)kept;
+    NvU8 sum = 0;
+    for (unsigned i = 0; i < 127; i++) sum = (NvU8)(sum + out[i]);
+    out[127] = (NvU8)(0u - sum);
+    *outSize = (NvU16)((1u + kept) * 128u);
+    return true;
+}
 
 // Laptop panel brightness. macOS gives the brightness keys and the brightness slider to its built-in
 // display, an AppleBacklightDisplay. IOGraphics creates one (AppleBacklightDisplay::probe) for a connection
@@ -622,7 +658,11 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     void surveyBar1();
     bool fConsoleAperture = false;
     NvU64 fBar1Base = 0;
+    // fEdid is the full NVKMS/override EDID (mode validation, ELD/audio, HDR, range). fMacEdid is what getDDCBlock
+    // and IODisplayEDID hand macOS: the same EDID with CEA extensions stripped when an override is active, so
+    // CoreDisplay does not classify the panel as a TV (nvrmEdidStripCea).
     NvU8 fEdid[NVKMS_KAPI_EDID_BUFFER_SIZE]; NvU16 fEdidSize = 0;
+    NvU8 fMacEdid[NVKMS_KAPI_EDID_BUFFER_SIZE]; NvU16 fMacEdidSize = 0;
     // The panel's physical size in millimetres, from the EDID's base block. Reported per mode as
     // IODisplayModeInformation.imageWidth/imageHeight; see nvrmEdidPanelSizeMm().
     NvU16 fEdidMmW = 0, fEdidMmH = 0;
@@ -724,6 +764,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool fEdidSwapped = false;
     void adoptSwappedDisplay();
     void takeEdid(const NvU8 *src, NvU32 size);
+    void deriveMacEdid();
     void clearDisplayAudioProperties();
     void publishDisplayAudioProperties();
     void refreshDisplayAudioProperties();
@@ -1663,17 +1704,14 @@ bool NVRMNVDAFramebuffer::kapiInit()
         NvBool contig = fKms->isContiguous ? fKms->isContiguous(fMem) : NV_FALSE;
         NvU64 kernelPhys = fPhysForVa ? fPhysForVa(fKva) : 0;
         NvU64 userPhys   = 0;
-        if (fKms->mapMemory(fDev, fMem, NVKMS_KAPI_MAPPING_TYPE_USER, &fUserPhys) && fUserPhys)
-            userPhys = (NvU64)(uintptr_t)fUserPhys;
-        FBLOG("%s: kva %s contiguous %u kernelPhys <phys> userPhys <phys> %s",
-              what, fKva ? "set" : "null", (unsigned)contig,
-              (kernelPhys == userPhys) ? "(same)" : "(different)");
+        FBLOG("%s: kva %s contiguous %u kernelPhys <phys>",
+              what, fKva ? "set" : "null", (unsigned)contig);
         bool onConsole = (consEnd > consBase) && kernelPhys
                          && (kernelPhys < consEnd) && ((kernelPhys + fMemBytes) > consBase);
         if (onConsole && nParked < 8) {
             FBLOG("%s attempt %d: 0x%llx+%llu OVERLAPS the console 0x%llx..0x%llx -- parking it "
                   "and re-rolling", what, attempt, kernelPhys, fSize, consBase, consEnd);
-            parked[nParked].m = fMem; parked[nParked].k = fKva; parked[nParked].u = fUserPhys;
+            parked[nParked].m = fMem; parked[nParked].k = fKva; parked[nParked].u = nullptr;
             nParked++;
             fMem = nullptr; fKva = nullptr; fUserPhys = nullptr;
             continue;
@@ -1685,8 +1723,11 @@ bool NVRMNVDAFramebuffer::kapiInit()
             FBLOG("%s: NOT CONTIGUOUS -- refusing to publish it as one flat range", what);
         } else if (verifyAperture(kernelPhys, "kernelPhys")) {
             fPhys = kernelPhys; haveAperture = true;
-        } else if (userPhys && userPhys != kernelPhys && verifyAperture(userPhys, "userPhys")) {
-            fPhys = userPhys; haveAperture = true;
+        } else if (fKms->mapMemory(fDev, fMem, NVKMS_KAPI_MAPPING_TYPE_USER, &fUserPhys) && fUserPhys) {
+            userPhys = (NvU64)(uintptr_t)fUserPhys;
+            if (userPhys != kernelPhys && verifyAperture(userPhys, "userPhys")) {
+                fPhys = userPhys; haveAperture = true;
+            }
         }
         if (haveAperture) {
             // Count a video-memory scanout against the BAR1 the accel budget may hand out. A system-memory scanout
@@ -1965,7 +2006,10 @@ void NVRMNVDAFramebuffer::publishDisplayAudioPropertiesNow()
     if (published) published = setProperty("port-number", port, sizeof port);
     if (published) published = setProperty("av-signal-type", signal, sizeof signal);
     if (published) published = setProperty("audio-codec-info", codecInfo);
-    if (published) published = setProperty("IODisplayEDID", fEdid, fEdidSize);
+    if (published) {
+        if (fMacEdidSize >= 128) published = setProperty("IODisplayEDID", fMacEdid, fMacEdidSize);
+        else published = setProperty("IODisplayEDID", fEdid, fEdidSize);
+    }
     OSSafeReleaseNULL(codecInfoObject);
     if (!published) {
         clearDisplayAudioProperties();
@@ -1994,29 +2038,48 @@ void NVRMNVDAFramebuffer::takeEdid(const NvU8 *src, NvU32 size)
     if (!nvrmEdidVerticalRange(fEdid, fEdidSize, &fVrrMinHz, &fVrrMaxHz)) fVrrMinHz = fVrrMaxHz = 0;
     fHdrCapable = nvrmEdidHdrPq(fEdid, fEdidSize, &fHdrMaxLumCode);
     if (fTimingCapsPublished) publishTimingCaps();   // the HDR 10 bpc offer depends on this answer
-    if (fEdidSize < 128) return;
+    if (fEdidSize < 128) { fMacEdidSize = 0; return; }
     bool twin = false;
     for (int k = 0; k < gNDpy && !twin; k++) {
         const struct nvrm_dpy_rec *o = &gDpy[k];
         if (o->handle == fDisplay || o->edidSize < 128) continue;
         twin = memcmp(o->edid + 8, fEdid + 8, 8) == 0;
     }
-    if (!twin) return;
-    char str[14];
-    const NvU32 was = (NvU32)fEdid[12] | ((NvU32)fEdid[13] << 8) | ((NvU32)fEdid[14] << 16) | ((NvU32)fEdid[15] << 24);
-    if (!nvrmEdidSerialString(fEdid, str, sizeof str)) {
-        FBLOG("fb%u: another display has this EDID identity (serial number %u) and no serial-number string tells them apart", fIndex, was);
+    if (twin) {
+        char str[14];
+        const NvU32 was = (NvU32)fEdid[12] | ((NvU32)fEdid[13] << 8) | ((NvU32)fEdid[14] << 16) | ((NvU32)fEdid[15] << 24);
+        if (!nvrmEdidSerialString(fEdid, str, sizeof str)) {
+            FBLOG("fb%u: another display has this EDID identity (serial number %u) and no serial-number string tells them apart", fIndex, was);
+        } else {
+            NvU32 h = 2166136261u;
+            for (const char *c = str; *c; c++) { h ^= (NvU8)*c; h *= 16777619u; }
+            h &= 0x7fffffffu;
+            if (!h) h = 1;
+            fEdid[12] = (NvU8)h; fEdid[13] = (NvU8)(h >> 8); fEdid[14] = (NvU8)(h >> 16); fEdid[15] = (NvU8)(h >> 24);
+            NvU8 sum = 0;
+            for (unsigned i = 0; i < 127; i++) sum = (NvU8)(sum + fEdid[i]);
+            fEdid[127] = (NvU8)(0u - sum);
+            FBLOG("fb%u: EDID serial number %u is shared with another display; serial string %s gives %u", fIndex, was, str, h);
+        }
+    }
+    deriveMacEdid();
+}
+void NVRMNVDAFramebuffer::deriveMacEdid()
+{
+    fMacEdidSize = 0;
+    if (fEdidSize < 128 || fEdidSize > sizeof fMacEdid) return;
+    bool overrideActive = false;
+    for (auto &e : gEdidOv) if (e.tried && e.handle == fDisplay && e.size) { overrideActive = true; break; }
+    NvU16 size = 0;
+    if (overrideActive && nvrmEdidCeaDropWanted() &&
+        nvrmEdidStripCea(fEdid, fEdidSize, fMacEdid, &size)) {
+        fMacEdidSize = size;
+        FBLOG("fb%u: macOS-visible EDID %u B (CEA extension(s) dropped, IOFBtv fix); NVKMS keeps the %u B override",
+              fIndex, (unsigned)size, (unsigned)fEdidSize);
         return;
     }
-    NvU32 h = 2166136261u;
-    for (const char *c = str; *c; c++) { h ^= (NvU8)*c; h *= 16777619u; }
-    h &= 0x7fffffffu;
-    if (!h) h = 1;
-    fEdid[12] = (NvU8)h; fEdid[13] = (NvU8)(h >> 8); fEdid[14] = (NvU8)(h >> 16); fEdid[15] = (NvU8)(h >> 24);
-    NvU8 sum = 0;
-    for (unsigned i = 0; i < 127; i++) sum = (NvU8)(sum + fEdid[i]);
-    fEdid[127] = (NvU8)(0u - sum);
-    FBLOG("fb%u: EDID serial number %u is shared with another display; serial string %s gives %u", fIndex, was, str, h);
+    fMacEdidSize = fEdidSize;
+    nvu_copy(fMacEdid, fEdid, fMacEdidSize);
 }
 void NVRMNVDAFramebuffer::adoptSwappedDisplay()
 {
@@ -3530,6 +3593,10 @@ void NVRMNVDAFramebuffer::stop(IOService *provider)
     if (fHwVblCb && fKms && fDev) {
         fKms->unregisterVblankIntrCallback(fDev, fHead, fHwVblCb); fHwVblCb = nullptr;
     }
+    if (fUserPhys && fKms && fDev && fMem) {
+        fKms->unmapMemory(fDev, fMem, NVKMS_KAPI_MAPPING_TYPE_USER, fUserPhys);
+        fUserPhys = nullptr;
+    }
     if (fBacklight) { nvrmBacklightClearGlobal(fBacklight); fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
     if (fGamma) { IOFree(fGamma, sizeof *fGamma); fGamma = nullptr; fGammaOn = false; }
     if (fWakeGate) { if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fWakeGate); OSSafeReleaseNULL(fWakeGate); }
@@ -4943,19 +5010,23 @@ static void nvrmfbInstallSysctl(void)
 
 bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
 {
+    NvU64 want = 0;
+    SInt64 budget = 0, before = 0;
+    struct NvKmsKapiMemory *mem = nullptr; void *kva = nullptr; NvU64 phys = 0;
+    {
     NVRMDisplayGate gate; if (!gate.valid()) return false;
     nvrmfbInstallSysctl();
     r->phys = 0; r->kva = nullptr; r->handle = nullptr; r->actualSize = 0; r->mappedTotal = 0;
     if (!fKms || !fDev) { FBLOG("nvAllocVram: no NVKMS device yet"); return false; }
-    NvU64 want = (r->size + 0xFFFFull) & ~0xFFFFull;
+    want = (r->size + 0xFFFFull) & ~0xFFFFull;
     if (!want) return false;
     if (fBarLen && fBarLen <= (512ull << 20)) want = nvrmVramSizeClass(want);   // few hole sizes in a small window (see nvrm-vram-class.h)
 
-    const SInt64 budget = (SInt64)nvrmSurfaceBudget(fBarLen, gVramDisplayBytes);
+    budget = (SInt64)nvrmSurfaceBudget(fBarLen, gVramDisplayBytes);
     gVramBudgetBytes = budget;
     // Parked blocks keep their BAR1 mapping (see below), so they count against the budget. On a 256 MB BAR1 (every
     // GTX 16, boards without Resizable BAR) the park ceiling is the smaller one, so surfaces keep most of the budget.
-    SInt64 before = OSAddAtomic64((SInt64)want, &gVramMappedBytes) + gVramParkedBytes;
+    before = OSAddAtomic64((SInt64)want, &gVramMappedBytes) + gVramParkedBytes;
     if (before + (SInt64)want > budget) {
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
         // A full 256 MB window is refused thousands of times in a session (one size, retried every frame: 1,413 lines in
@@ -4977,8 +5048,6 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                   (long long)budget, (unsigned long long)fBarLen);
         return false;
     }
-
-    struct NvKmsKapiMemory *mem = nullptr; void *kva = nullptr; NvU64 phys = 0;
 
     for (int attempt = 0; attempt < 8 && !mem; attempt++) {
         struct NvKmsKapiAllocateMemoryParams mp; nvu_zero(&mp, sizeof mp);
@@ -5088,16 +5157,26 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                   (long long)budget, (unsigned long long)fBarLen);
         return false;
     }
+    }
 
+    // Zeroing through BAR1 can take ~20 ms per 8 MiB; drop NVRMDisplayGate so flips and cursor updates on all heads
+    // keep running while this not-yet-published allocation is cleared and probed.
     nvu_zero_wide(kva, (size_t)want);
     volatile NvU64 *q = (volatile NvU64 *)kva;
     q[0] = 0x5A5AA5A5C0FFEE01ull;
     NvU64 back = q[0];
     q[0] = 0;
+
+    NVRMDisplayGate gate;
+    if (!gate.valid() || !fKms || !fDev) {
+        OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+        return false;
+    }
     if (back != 0x5A5AA5A5C0FFEE01ull) {
         FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
               "the aperture is not live; refusing to hand this out",
               (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
+        if (fBar1Base && phys >= fBar1Base) nvrmHolesRemove(&gVramHoles, phys - fBar1Base, want);
         fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
         fKms->freeMemory(fDev, mem);
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
@@ -5106,6 +5185,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
 
     const UInt64 allocationCookie = gAllocations.insert(mem, want);
     if (!allocationCookie) {
+        if (fBar1Base && phys >= fBar1Base) nvrmHolesRemove(&gVramHoles, phys - fBar1Base, want);
         fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
         fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes); return false;
     }
@@ -5921,9 +6001,12 @@ IOReturn NVRMNVDAFramebuffer::doI2CRequest(UInt32 bus, struct IOI2CBusTiming *, 
 }
 IOReturn NVRMNVDAFramebuffer::getDDCBlock(IOIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits, UInt8 *data, IOByteCount *length)
 {
-    if (fDpyLost || blockType != kIODDCBlockTypeEDID || blockNumber == 0 || blockNumber * 128 > fEdidSize) return kIOReturnUnsupported;
+    const bool haveMac = fMacEdidSize >= 128;
+    const NvU8 *edid = haveMac ? fMacEdid : fEdid;
+    const NvU16 edidSize = haveMac ? fMacEdidSize : fEdidSize;
+    if (fDpyLost || blockType != kIODDCBlockTypeEDID || blockNumber == 0 || blockNumber * 128 > edidSize) return kIOReturnUnsupported;
     if (*length < 128) return kIOReturnBadArgument;
-    nvu_copy(data, fEdid + (blockNumber - 1) * 128, 128); *length = 128;
+    nvu_copy(data, edid + (blockNumber - 1) * 128, 128); *length = 128;
     return kIOReturnSuccess;
 }
 IOReturn NVRMNVDAFramebuffer::registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef)

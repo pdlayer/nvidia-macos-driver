@@ -45,6 +45,20 @@ int main(void)
     nvmtl_ic_release(c, 0x10000 + 7, 500, gone); nvmtl_ic_release(c, 0x10000 + 9, 100, gone);
     ARM("a full table gives up the idle entry unused longest",
         nvmtl_ic_insert(c, 900, 64, 1, (uintptr_t)extra.buf, &extra, sizeof extra, ev, &evid) == 1 && evid == 0x10000 + 9 && ((H *)ev)->tag == 9);
+    /* accounting counts the rounded grant size the kernel charges, and trimming only gives up idle entries */
+    free(c); c = calloc(1, sizeof *c);
+    H big = { (void *)0x20000, 2 }, small = { (void *)0x20001, 3 };
+    ARM("a 1080p surface is accounted as its 8 MiB grant class",
+        nvmtl_ic_insert(c, 1, 8323072, 1, (uintptr_t)big.buf, &big, sizeof big, ev, &evid) == 1 && c->total == (8u << 20));
+    nvmtl_ic_release(c, (uintptr_t)big.buf, 100, gone);
+    nvmtl_ic_insert(c, 2, 2097152, 2, (uintptr_t)small.buf, &small, sizeof small, ev, &evid);
+    ARM("trimming over the cap evicts an idle entry and counts only the live one",
+        nvmtl_ic_trim(c, 8u << 20, list, 4) == 1 && c->total == (2u << 20));
+    free(c); c = calloc(1, sizeof *c);
+    nvmtl_ic_insert(c, 1, 8323072, 1, (uintptr_t)big.buf, &big, sizeof big, ev, &evid);
+    nvmtl_ic_insert(c, 2, 2097152, 2, (uintptr_t)small.buf, &small, sizeof small, ev, &evid);
+    ARM("trimming never takes a held entry",
+        nvmtl_ic_trim(c, 0, list, 4) == 0 && c->total == (10u << 20));
     free(c);
     return fails ? 1 : 0;
 }

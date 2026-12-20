@@ -516,7 +516,7 @@ extern "C" void nv_pm_alias_drop(void *cookie)
     bool release = (--a->kmaps == 0) && a->freed && !a->pinned;
     IOSimpleLockUnlock(nv_pm_lock);
     OSDecrementAtomic64((volatile SInt64 *)&nv_pm_alias_live);
-    if (release) { OSIncrementAtomic64((volatile SInt64 *)&nv_pm_deferred_rel); nv_pm_note(8, a->ptes ? a->ptes[0] : 0, a->bytes, 0); nv_q_put(a); }
+    if (release) { OSIncrementAtomic64((volatile SInt64 *)&nv_pm_deferred_rel); nv_pm_note(8, a->ptes ? a->ptes[0] : 0, a->bytes, 0); if (nv_diag_on()) nv_q_put(a); else nv_q_release(a); }
 }
 // Only the framebuffer aperture. nv_pm_is_gpu below answers for every bar, which is what its other
 // callers want, but a range handed to a user process must never be the register file: a writable mapping
@@ -1145,11 +1145,21 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
     void *va = md->getBytesNoCopy();
     if (zeroed && va) nvx2_memset(va, 0, (size_t)bytes);
     NvU32 n = contiguous ? 1 : page_count;
-    for (NvU32 i = 0; i < n; i++) {
+    if (contiguous) {
         IOByteCount len = 0;
-        addr64_t phys = md->getPhysicalSegment((IOByteCount)((NvU64)i * PAGE_SIZE), &len, kIOMemoryMapperNone);
-        if (phys == 0) { kprintf("NVRM-xnu:   getPhysicalSegment(page %u) FAILED\n", i); md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
-        pte_array[i] = phys;
+        addr64_t phys = md->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
+        if (phys == 0) { kprintf("NVRM-xnu:   getPhysicalSegment(page 0) FAILED\n"); md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
+        pte_array[0] = phys;
+    } else {
+        for (NvU32 i = 0; i < n; ) {
+            IOByteCount len = 0;
+            addr64_t phys = md->getPhysicalSegment((IOByteCount)((NvU64)i * PAGE_SIZE), &len, kIOMemoryMapperNone);
+            if (phys == 0 || len < PAGE_SIZE) { kprintf("NVRM-xnu:   getPhysicalSegment(page %u) FAILED\n", i); md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
+            NvU32 run = (NvU32)(len / PAGE_SIZE);
+            if (run > n - i) run = n - i;
+            for (NvU32 k = 0; k < run; k++) pte_array[i + k] = phys + (NvU64)k * PAGE_SIZE;
+            i += run;
+        }
     }
     nv_xnu_alloc *a = (nv_xnu_alloc *)kern_os_malloc(sizeof *a);
     if (!a) { md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
@@ -1164,9 +1174,11 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
     if (nv_diag_on()) nv_pv_start();   // detect-only page sentinel thread from the class-F panic hunt
     *priv_data = a;
     if (nv_xnu_live_n < 512) nv_xnu_live[nv_xnu_live_n++] = a;
-    nv_watch_init(); nv_q_init(); OSIncrementAtomic64((volatile SInt64 *)&nv_watch_allocs); OSAddAtomic64((SInt64)bytes, (volatile SInt64 *)&nv_watch_bytes_seen);
-    if (contiguous) nv_watch_range("ALLOC", pte_array[0], bytes, pte_array[0], bytes, cache_type, contiguous);
-    else for (NvU32 i = 0; i < n; i++) nv_watch_range("ALLOC", pte_array[i], PAGE_SIZE, pte_array[0], bytes, cache_type, contiguous);
+    if (nv_diag_on()) {
+        nv_watch_init(); nv_q_init(); OSIncrementAtomic64((volatile SInt64 *)&nv_watch_allocs); OSAddAtomic64((SInt64)bytes, (volatile SInt64 *)&nv_watch_bytes_seen);
+        if (contiguous) nv_watch_range("ALLOC", pte_array[0], bytes, pte_array[0], bytes, cache_type, contiguous);
+        else for (NvU32 i = 0; i < n; i++) nv_watch_range("ALLOC", pte_array[i], PAGE_SIZE, pte_array[0], bytes, cache_type, contiguous);
+    }
     if (nv_xnu_chat()) kprintf("NVRM-xnu:   pages ok va=0x%llx pte[0]=0x%llx\n", (unsigned long long)(uintptr_t)va, pte_array[0]);
     return NV_OK;
 }
@@ -1174,13 +1186,15 @@ NV_STATUS NV_API_CALL nv_free_pages(nv_state_t *nv, NvU32 page_count, NvBool con
 {
     TRC; nv_xnu_alloc *a = (nv_xnu_alloc *)priv_data; if (!a) return NV_OK;
     for (int i = 0; i < nv_xnu_live_n; i++) if (nv_xnu_live[i] == a) nv_xnu_live[i] = NULL;
-    OSIncrementAtomic64((volatile SInt64 *)&nv_watch_frees);
+    const bool diag = nv_diag_on();
+    const NvU64 phys0 = a->ptes ? a->ptes[0] : 0;
+    if (diag) OSIncrementAtomic64((volatile SInt64 *)&nv_watch_frees);
     bool pinned = false;
     for (NvU64 off = 0; off < a->bytes; ) {
         IOByteCount len = 0; addr64_t p = a->md->getPhysicalSegment((IOByteCount)off, &len, kIOMemoryMapperNone);
         if (!p || !len) break;
         if (off + len > a->bytes) len = (IOByteCount)(a->bytes - off);
-        nv_watch_range("FREE", p, len, a->md->getPhysicalSegment(0, NULL, kIOMemoryMapperNone), a->bytes, a->cache, a->contig);
+        if (diag) nv_watch_range("FREE", p, len, phys0, a->bytes, a->cache, a->contig);
         if (nv_xnu_kmap_overlap(p, len)) pinned = true;
         off += len;
     }
@@ -1191,7 +1205,8 @@ NV_STATUS NV_API_CALL nv_free_pages(nv_state_t *nv, NvU32 page_count, NvBool con
         if (!pinned) { OSIncrementAtomic64((volatile SInt64 *)&nv_pm_deferred_n); nv_pm_note(3, pm0, pmb, 0); }
         return NV_OK;
     }
-    nv_q_put(a); return NV_OK;
+    if (diag) nv_q_put(a); else nv_q_release(a);
+    return NV_OK;
 }
 void *NV_API_CALL nv_alloc_kernel_mapping(nv_state_t *nv, void *pAllocPrivate, NvU64 pageIndex, NvU32 pageOffset, NvU64 size, void **pPrivate)
 {
@@ -1221,7 +1236,7 @@ void NV_API_CALL nv_free_kernel_mapping(nv_state_t *nv, void *pAllocPrivate, voi
 
 NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *dev, NvU64 page_count, NvU64 *va_array, NvBool contig, NvBool cache_type, void **priv)
 {
-    kprintf("NVRM-xnu: >nv_dma_map_alloc pages=%llu contig=%u first=0x%llx (identity)\n", page_count, contig, va_array ? va_array[0] : 0);
+    if (nv_xnu_chat()) kprintf("NVRM-xnu: >nv_dma_map_alloc pages=%llu contig=%u first=0x%llx (identity)\n", page_count, contig, va_array ? va_array[0] : 0);
     *priv = NULL; return NV_OK;
 }
 NV_STATUS NV_API_CALL nv_dma_unmap_alloc(nv_dma_device_t *dev, NvU64 page_count, NvU64 *va_array, void **priv) { TRC; return NV_OK; }

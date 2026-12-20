@@ -152,6 +152,82 @@ impl Emitter {
         Ok(true)
     }
 
+    /// A vector loaded through a pointer to a struct of scalar fields (`{ i32, i32 }` read as `<2 x float>`): the load
+    /// is of the struct, each field becomes a lane, and fields whose type differs from the vector element are bitcast.
+    pub(in crate::native::emitter) fn emit_scalar_struct_as_vector_load(
+        &mut self,
+        result: Word,
+        pointee: &LlType,
+        result_ty: &LlType,
+        ptr: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let (LlType::Struct(fields), LlType::Vector(vector_elem, vector_len)) = (pointee, result_ty)
+        else {
+            return Ok(false);
+        };
+        if fields.len() as u32 != *vector_len || !is_scalar_storage_type(vector_elem) {
+            return Ok(false);
+        }
+        let Some(vector_elem_bits) = bitcast_width(vector_elem) else {
+            return Ok(false);
+        };
+        let mut field_types = Vec::with_capacity(fields.len());
+        for field in fields {
+            let field = self.resolve_type(field)?;
+            if !is_scalar_storage_type(&field) || bitcast_width(&field) != Some(vector_elem_bits) {
+                return Ok(false);
+            }
+            field_types.push(field);
+        }
+
+        let struct_type = self.type_id(pointee)?;
+        let loaded = self.fresh();
+        instructions.push(Self::inst(
+            Op::Load,
+            Some(struct_type),
+            Some(loaded),
+            vec![Operand::IdRef(ptr)],
+        ));
+        let vector_elem_type = self.type_id(vector_elem)?;
+        let mut lanes = Vec::with_capacity(*vector_len as usize);
+        for (lane, field) in field_types.iter().enumerate() {
+            let field_type = self.type_id(field)?;
+            let value = self.fresh();
+            instructions.push(Self::inst(
+                Op::CompositeExtract,
+                Some(field_type),
+                Some(value),
+                vec![
+                    Operand::IdRef(loaded),
+                    Operand::LiteralBit32(lane as u32),
+                ],
+            ));
+            let value = if types_compatible(field, vector_elem) && field_type == vector_elem_type
+            {
+                value
+            } else {
+                let reinterpreted = self.fresh();
+                instructions.push(Self::inst(
+                    Op::Bitcast,
+                    Some(vector_elem_type),
+                    Some(reinterpreted),
+                    vec![Operand::IdRef(value)],
+                ));
+                reinterpreted
+            };
+            lanes.push(Operand::IdRef(value));
+        }
+        let vector_type = self.type_id(result_ty)?;
+        instructions.push(Self::inst(
+            Op::CompositeConstruct,
+            Some(vector_type),
+            Some(result),
+            lanes,
+        ));
+        Ok(true)
+    }
+
     pub(in crate::native::emitter) fn emit_narrowing_vector_store(
         &mut self,
         object: &TypedValue,

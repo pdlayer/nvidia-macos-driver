@@ -93,8 +93,13 @@ fn keep_on_storage_buffer(m: &mut rspirv::dr::Module, seeds: &[u32], sb_types: &
     for (pos, t) in places { m.types_global_values.insert(pos, t); }
 }
 
+fn no_air_align() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVMTL_NO_AIR_ALIGN").is_some())
+}
+
 fn keep_stated_align(scalar: u32, stated: Option<&Operand>) -> u32 {
-    if std::env::var_os("NVMTL_NO_AIR_ALIGN").is_some() { return scalar; }
+    if no_air_align() { return scalar; }
     match stated { Some(Operand::LiteralBit32(a)) if a.is_power_of_two() && *a <= 16 => scalar.max(*a), _ => scalar }
 }
 

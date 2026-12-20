@@ -1990,21 +1990,32 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
         case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB: bpp = 4; break;
         default: return; }
     if (bpp != im->bpp) return;
-    size_t cap = (size_t)((w + 1) / 2) * ((h + 1) / 2) * bpp; uint8_t *cur = malloc(cap), *nxt = malloc(cap);
-    if (!cur || !nxt) { free(cur); free(nxt); return; }
-    const uint8_t *src = bytes; size_t srow = row; uint32_t sw = w, sh = h;
-    for (NSUInteger l = 1; l < mips; l++) {
+    uint32_t n = (uint32_t)(mips - 1);
+    if (n > 16) return;
+    uint32_t sw = w, sh = h; size_t total = 0;
+    size_t offs[16]; uint32_t ws[16], hs[16];
+    for (uint32_t i = 0; i < n; i++) {
         uint32_t dw = sw > 1 ? sw / 2 : 1, dh = sh > 1 ? sh / 2 : 1;
+        offs[i] = total; ws[i] = dw; hs[i] = dh;
+        total += (size_t)dw * dh * bpp;
+        sw = dw; sh = dh;
+    }
+    uint8_t *packed = malloc(total);
+    if (!packed) return;
+    const uint8_t *src = bytes; size_t srow = row; sw = w; sh = h;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t dw = ws[i], dh = hs[i];
+        uint8_t *lvl = packed + offs[i];
         for (uint32_t y = 0; y < dh; y++) for (uint32_t x = 0; x < dw; x++) {
             uint32_t x0 = 2 * x, x1 = 2 * x + 1 < sw ? 2 * x + 1 : x0, y0 = 2 * y, y1 = 2 * y + 1 < sh ? 2 * y + 1 : y0;
             const uint8_t *p00 = src + (size_t)y0 * srow + (size_t)x0 * bpp, *p01 = src + (size_t)y0 * srow + (size_t)x1 * bpp;
             const uint8_t *p10 = src + (size_t)y1 * srow + (size_t)x0 * bpp, *p11 = src + (size_t)y1 * srow + (size_t)x1 * bpp;
-            uint8_t *d = nxt + ((size_t)y * dw + x) * bpp;
+            uint8_t *d = lvl + ((size_t)y * dw + x) * bpp;
             for (unsigned c = 0; c < bpp; c++) d[c] = (uint8_t)((p00[c] + p01[c] + p10[c] + p11[c] + 2) / 4); }
-        if (nvmtl_vk_image_write_region_level_layer(t->_q, im, nxt, (size_t)dw * bpp, 0, 0, dw, dh, (uint32_t)l, t->_baseSlice)) break;
-        uint8_t *tmp = cur; cur = nxt; nxt = tmp; src = cur; srow = (size_t)dw * bpp; sw = dw; sh = dh;
+        src = lvl; srow = (size_t)dw * bpp; sw = dw; sh = dh;
     }
-    free(cur); free(nxt);
+    nvmtl_vk_image_write_mips(t->_q, im, packed, offs, ws, hs, 1, n, t->_baseSlice);
+    free(packed);
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("replaceRegion: the region does not fit the copy path — REFUSED"); return; }
@@ -2049,6 +2060,10 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
 // texture is sampled through a sampler of another type (Minecraft 26's R8Sint/R32Float buffer textures), every draw
 // until it gets one.
 static NVMTLTexture *nvmtl_texbuf_view(NVMTLTexture *t, MTLPixelFormat f) {
+    @synchronized(t) {
+        NVMTLTexture *hit = t->_tbViews[@(f)];
+        if (hit) return hit;
+    }
     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (!t->_backBuf || nvmtl_pixfmt_public(f, &vkf, &bpp, &a8) || a8 || !bpp || !t->_backBPR || t->_backBPR % bpp) {
@@ -2056,7 +2071,14 @@ static NVMTLTexture *nvmtl_texbuf_view(NVMTLTexture *t, MTLPixelFormat f) {
     MTLTextureDescriptor *d = NVMTL_SINCE(10.14, MTLTextureDescriptor *, [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:f width:t->_backBPR / bpp
                                                                             resourceOptions:[t->_backBuf resourceOptions] usage:t->_usage], nil);
     if (!d) return nil;   // texture buffers arrive with macOS 10.14
-    return nvmtl_texbuf_make(t->_backBuf, d, t->_backOff);
+    NVMTLTexture *v = nvmtl_texbuf_make(t->_backBuf, d, t->_backOff);
+    if (v) {
+        @synchronized(t) {
+            if (!t->_tbViews) t->_tbViews = [NSMutableDictionary new];
+            if (t->_tbViews.count < 16) t->_tbViews[@(f)] = v;
+        }
+    }
+    return v;
 }
 - (id<MTLTexture>)nvmtlViewWithFormat:(MTLPixelFormat)f levels:(NSRange)levels {
     if (!levels.length || levels.location >= self.mipmapLevelCount || levels.length > self.mipmapLevelCount - levels.location) return nil;

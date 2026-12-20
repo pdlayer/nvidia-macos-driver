@@ -59,3 +59,1248 @@ diff -ruN a/src/vulkan/meson.build b/src/vulkan/meson.build
    )
  endif
  
+diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
+--- a/src/nouveau/vulkan/nvk_instance.c
++++ b/src/nouveau/vulkan/nvk_instance.c
+@@ -11,10 +11,15 @@
+ #include "vulkan/wsi/wsi_common.h"
+ 
+ #include "util/build_id.h"
++#ifdef __APPLE__
++#include <dlfcn.h>
++#include <mach-o/loader.h>
++#endif
+ #include "util/detect_os.h"
+ #include "util/mesa-blake3.h"
+ #include "util/os_misc.h"
+ #include "util/u_debug.h"
++#include "nvmtl_cfg.h"
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+ nvk_EnumerateInstanceVersion(uint32_t *pApiVersion)
+@@ -38,6 +43,9 @@
+ #ifdef VK_USE_PLATFORM_WAYLAND_KHR
+    .KHR_wayland_surface = true,
+ #endif
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   .EXT_metal_surface = true,
++#endif
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+    .KHR_xcb_surface = true,
+ #endif
+@@ -96,7 +104,7 @@
+       { NULL, 0 },
+    };
+ 
+-   instance->debug_flags = parse_debug_string(os_get_option("NVK_DEBUG"), flags);
++   instance->debug_flags = parse_debug_string(nvmtl_cfg_getenv("NVK_DEBUG"), flags);
+ }
+ 
+ static void
+@@ -161,10 +169,10 @@
+    nvk_init_experimental_flags(instance);
+    nvk_init_dri_options(instance);
+ 
+-   instance->vk.physical_devices.try_create_for_drm =
+-      nvk_create_drm_physical_device;
++   instance->vk.physical_devices.enumerate = nvk_enumarate_physical_devices;
+    instance->vk.physical_devices.destroy = nvk_physical_device_destroy;
+ 
++#if !defined(__HAIKU__) && !defined(__APPLE__)
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(nvk_CreateInstance);
+    if (!note) {
+@@ -182,6 +190,37 @@
+ 
+    STATIC_ASSERT(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
+    copy_build_id_to_sha1(instance->driver_build_sha, note);
++#elif defined(__APPLE__)
++   /*: with the build-id skipped this stayed all zero, so the disk shader cache was keyed on a CONSTANT and
++    * served shaders compiled by the PREVIOUS driver build after every rebuild (a fixed NIR pass kept faulting until
++    * the cache was deleted by hand). Mach-O has no build-id note; the dylib's LC_UUID is the same thing.
++    * 26.3: driver_build_sha is BLAKE3_KEY_LEN now (was SHA1), so the UUID is hashed with blake3 to fill all of it. */
++   {
++      Dl_info info;
++      const struct mach_header_64 *mh = NULL;
++      if (dladdr((const void *)nvk_CreateInstance, &info) && info.dli_fbase)
++         mh = info.dli_fbase;
++      uint8_t uuid[16];
++      bool found = false;
++      if (mh && mh->magic == MH_MAGIC_64) {
++         const struct load_command *lc = (const struct load_command *)(mh + 1);
++         for (uint32_t i = 0; i < mh->ncmds && !found; i++) {
++            if (lc->cmd == LC_UUID) {
++               memcpy(uuid, ((const struct uuid_command *)lc)->uuid, sizeof(uuid));
++               found = true;
++            }
++            lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
++         }
++      }
++      if (!found) {
++         result = vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
++                            "Failed to find the driver's LC_UUID (the build id on Mach-O)");
++         goto fail_init;
++      }
++      STATIC_ASSERT(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
++      _mesa_blake3_compute(uuid, sizeof(uuid), instance->driver_build_sha);
++   }
++#endif
+ 
+    *pInstance = nvk_instance_to_handle(instance);
+    return VK_SUCCESS;
+diff --git a/src/nouveau/vulkan/nvk_physical_device.h b/src/nouveau/vulkan/nvk_physical_device.h
+--- a/src/nouveau/vulkan/nvk_physical_device.h
++++ b/src/nouveau/vulkan/nvk_physical_device.h
+@@ -96,6 +96,7 @@
+ VkResult nvk_create_drm_physical_device(struct vk_instance *vk_instance,
+                                         struct _drmDevice *drm_device,
+                                         struct vk_physical_device **pdev_out);
++VkResult nvk_enumarate_physical_devices(struct vk_instance *instance);
+ 
+ void nvk_physical_device_destroy(struct vk_physical_device *vk_device);
+ 
+@@ -105,7 +106,8 @@
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
+     defined(VK_USE_PLATFORM_XCB_KHR) || \
+     defined(VK_USE_PLATFORM_XLIB_KHR) || \
+-    defined(VK_USE_PLATFORM_DISPLAY_KHR)
++    defined(VK_USE_PLATFORM_DISPLAY_KHR) || \
++    defined(VK_USE_PLATFORM_METAL_EXT)
+ #define NVK_USE_WSI_PLATFORM
+ #endif
+ 
+diff --git a/src/nouveau/vulkan/nvk_upload_queue.h b/src/nouveau/vulkan/nvk_upload_queue.h
+--- a/src/nouveau/vulkan/nvk_upload_queue.h
++++ b/src/nouveau/vulkan/nvk_upload_queue.h
+@@ -11,6 +11,8 @@
+ #include "util/simple_mtx.h"
+ 
+ struct nvk_device;
++struct nvk_image;
++struct nvk_buffer;
+ struct nvkmd_ctx;
+ 
+ struct nvk_upload_queue {
+@@ -46,4 +48,11 @@
+                                struct nvk_upload_queue *queue,
+                                uint64_t dst_addr, uint32_t data, size_t size);
+ 
++VkResult nvk_upload_queue_copy_image_to_buffer(struct nvk_device *dev,
++                                               struct nvk_upload_queue *queue,
++                                               struct nvk_image *src,
++                                               struct nvk_buffer *dst,
++                                               uint32_t width, uint32_t height,
++                                               uint32_t dst_bpr);
++
+ #endif /* NVK_UPLOAD_QUEUE_H */
+diff --git a/src/nouveau/vulkan/nvk_upload_queue.c b/src/nouveau/vulkan/nvk_upload_queue.c
+--- a/src/nouveau/vulkan/nvk_upload_queue.c
++++ b/src/nouveau/vulkan/nvk_upload_queue.c
+@@ -6,12 +6,17 @@
+ #include "nvk_upload_queue.h"
+ 
+ #include "nvk_device.h"
++#include "nvk_image.h"
++#include "nvk_buffer.h"
+ #include "nvk_physical_device.h"
+ #include "nvkmd/nvkmd.h"
+ #include "vk_alloc.h"
++#include "util/format/u_format.h"
+ 
+ #include "nv_push.h"
+ #include "nv_push_cl90b5.h"
++#include "nv_push_clc1b5.h"
++#include "nv_push_clcab5.h"
+ 
+ VkResult
+ nvk_upload_queue_init(struct nvk_device *dev,
+@@ -282,4 +287,136 @@
+    simple_mtx_unlock(&queue->mutex);
+ 
+    return result;
++}
++
++static uint32_t
++nvk_upload_nil_to_nvcab5_gob_type(enum nil_gob_type gob_type)
++{
++#define NVCAB5_GOB_KIND(NV) NVCAB5_SET_SRC_BLOCK_SIZE_KIND_BPP_BL_##NV
++   switch (gob_type) {
++   case NIL_GOB_TYPE_TURING_COLOR2_D:  return NVCAB5_GOB_KIND(32);
++   case NIL_GOB_TYPE_BLACKWELL8_BIT:   return NVCAB5_GOB_KIND(8);
++   case NIL_GOB_TYPE_BLACKWELL16_BIT:  return NVCAB5_GOB_KIND(16);
++   case NIL_GOB_TYPE_BLACKWELL_Z24:    return NVCAB5_GOB_KIND(24);
++   default:
++      UNREACHABLE("Invalid GOB type on Blackwell+");
++   }
++#undef NVCAB5_GOB_KIND
+ }
++
++VkResult
++nvk_upload_queue_copy_image_to_buffer(struct nvk_device *dev,
++                                      struct nvk_upload_queue *queue,
++                                      struct nvk_image *src,
++                                      struct nvk_buffer *dst,
++                                      uint32_t width, uint32_t height,
++                                      uint32_t dst_bpr)
++{
++   if (src == NULL || dst == NULL || src->plane_count < 1)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   const struct nvk_image_plane *plane = &src->planes[0];
++   if (plane->nil.sample_layout != NIL_SAMPLE_LAYOUT_1X1)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   if (width == 0 || height == 0 ||
++       width > src->vk.extent.width || height > src->vk.extent.height)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   const struct nil_image_level *lvl = &plane->nil.levels[0];
++   const uint32_t bpp = util_format_get_blocksize(plane->nil.format.p_format);
++   const uint64_t src_addr = nvk_image_plane_base_address(plane) + lvl->offset_B;
++   const uint64_t dst_addr = vk_buffer_address(&dst->vk, 0);
++   const uint16_t copy_cls = nvk_device_physical(dev)->info.cls_copy;
++
++   if (bpp == 0 || (dst_bpr % bpp) != 0 ||
++       (uint64_t)dst_bpr * height > dst->vk.size ||
++       src_addr == 0 || dst_addr == 0)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   const struct nil_Extent4D_Pixels lvl_extent_px =
++      nil_image_level_extent_px(&plane->nil, 0);
++   const struct nil_Extent4D_Elements extent_el =
++      nil_extent4d_px_to_el(lvl_extent_px, plane->nil.format,
++                            plane->nil.sample_layout);
++
++   simple_mtx_lock(&queue->mutex);
++
++   const uint32_t cmd_size_dw = 36;
++   if (queue->push.end + cmd_size_dw > queue->push.limit) {
++      VkResult result = nvk_upload_queue_flush_locked(dev, queue, NULL);
++      if (result != VK_SUCCESS) {
++         simple_mtx_unlock(&queue->mutex);
++         return result;
++      }
++   }
++
++   struct nv_push *p = &queue->push;
++
++   P_MTHD(p, NV90B5, OFFSET_IN_UPPER);
++   P_NV90B5_OFFSET_IN_UPPER(p, src_addr >> 32);
++   P_NV90B5_OFFSET_IN_LOWER(p, src_addr & 0xffffffff);
++   P_NV90B5_OFFSET_OUT_UPPER(p, dst_addr >> 32);
++   P_NV90B5_OFFSET_OUT_LOWER(p, dst_addr & 0xffffffff);
++   P_NV90B5_PITCH_IN(p, lvl->row_stride_B);
++   P_NV90B5_PITCH_OUT(p, dst_bpr);
++   P_NV90B5_LINE_LENGTH_IN(p, width * bpp);
++   P_NV90B5_LINE_COUNT(p, height);
++
++   uint32_t src_layout;
++   if (lvl->tiling.gob_type != NIL_GOB_TYPE_LINEAR) {
++      P_MTHD(p, NV90B5, SET_SRC_BLOCK_SIZE);
++      assert(nil_gob_type_height(lvl->tiling.gob_type) == 8);
++
++      if (copy_cls >= BLACKWELL_DMA_COPY_B) {
++         P_NVCAB5_SET_SRC_BLOCK_SIZE(p, {
++            .width = 0, /* Tiles are always 1 GOB wide */
++            .height = lvl->tiling.y_log2,
++            .depth = lvl->tiling.z_log2,
++            .gob_height = GOB_HEIGHT_GOB_HEIGHT_FERMI_8,
++            .kind_bpp = nvk_upload_nil_to_nvcab5_gob_type(lvl->tiling.gob_type),
++         });
++      } else {
++         P_NV90B5_SET_SRC_BLOCK_SIZE(p, {
++            .width = 0, /* Tiles are always 1 GOB wide */
++            .height = lvl->tiling.y_log2,
++            .depth = lvl->tiling.z_log2,
++            .gob_height = GOB_HEIGHT_GOB_HEIGHT_FERMI_8,
++         });
++      }
++      P_NV90B5_SET_SRC_WIDTH(p, (lvl->row_stride_B / bpp) * bpp);
++      P_NV90B5_SET_SRC_HEIGHT(p, extent_el.height);
++      P_NV90B5_SET_SRC_DEPTH(p, extent_el.depth);
++      P_NV90B5_SET_SRC_LAYER(p, 0);
++
++      if (copy_cls >= PASCAL_DMA_COPY_B) {
++         P_MTHD(p, NVC1B5, SRC_ORIGIN_X);
++         P_NVC1B5_SRC_ORIGIN_X(p, 0);
++         P_NVC1B5_SRC_ORIGIN_Y(p, 0);
++      } else {
++         P_MTHD(p, NV90B5, SET_SRC_ORIGIN);
++         P_NV90B5_SET_SRC_ORIGIN(p, {
++            .x = 0,
++            .y = 0,
++         });
++      }
++
++      src_layout = NV90B5_LAUNCH_DMA_SRC_MEMORY_LAYOUT_BLOCKLINEAR;
++   } else {
++      src_layout = NV90B5_LAUNCH_DMA_SRC_MEMORY_LAYOUT_PITCH;
++   }
++
++   P_IMMD(p, NV90B5, LAUNCH_DMA, {
++      .data_transfer_type = DATA_TRANSFER_TYPE_NON_PIPELINED,
++      .multi_line_enable = MULTI_LINE_ENABLE_TRUE,
++      .flush_enable = FLUSH_ENABLE_TRUE,
++      .src_memory_layout = src_layout,
++      .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
++      .remap_enable = REMAP_ENABLE_FALSE,
++   });
++
++   VkResult result = nvk_upload_queue_sync_locked(dev, queue);
++   simple_mtx_unlock(&queue->mutex);
++
++   return result;
++}
+diff --git a/src/nouveau/vulkan/nvk_wsi.c b/src/nouveau/vulkan/nvk_wsi.c
+--- a/src/nouveau/vulkan/nvk_wsi.c
++++ b/src/nouveau/vulkan/nvk_wsi.c
+@@ -3,10 +3,34 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "nvk_wsi.h"
++#include "nvk_device.h"
++#include "nvk_image.h"
++#include "nvk_buffer.h"
++#include "nvk_upload_queue.h"
+ #include "nvk_instance.h"
+ #include "nvkmd/nvkmd.h"
+ #include "wsi_common.h"
++#include <stdlib.h>
+ 
++#ifdef VK_USE_PLATFORM_METAL_EXT
++static void
++nvk_wsi_stage_import(const void *rec)
++{
++   nvmtl_nvk_stage_import((const struct nvmtl_nvk_share *)rec);
++}
++
++static VkResult
++nvk_wsi_copy_image_to_buffer(VkDevice _device, VkImage _src, VkBuffer _dst,
++                             uint32_t width, uint32_t height, uint32_t dst_bpr)
++{
++   VK_FROM_HANDLE(nvk_device, dev, _device);
++   VK_FROM_HANDLE(nvk_image, src, _src);
++   VK_FROM_HANDLE(nvk_buffer, dst, _dst);
++   return nvk_upload_queue_copy_image_to_buffer(dev, &dev->upload,
++                                                src, dst, width, height, dst_bpr);
++}
++#endif
++
+ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+ {
+@@ -22,8 +46,19 @@
+    int display_fd = -1;
+    if (pdev->vk.instance->enabled_extensions.KHR_display)
+       display_fd = nvkmd_pdev_get_drm_primary_fd(pdev->nvkmd);
++   /* Windows on macOS are CAMetalLayers. The Metal swapchain's hardware path
++    * binds a drawable texture to a VkImage, which only a Metal-native driver
++    * can do. The software path renders into a linear host-visible buffer
++    * image and the layer helper copies that into the drawable, which any
++    * driver can provide. */
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   const char *sw_env = getenv("NVK_METAL_WSI_SW");
++   const bool sw_present = sw_env && sw_env[0] == '1';
++#else
++   const bool sw_present = false;
++#endif
+    struct wsi_device_options wsi_options = {
+-      .sw_device = false
++      .sw_device = sw_present
+    };
+    result = wsi_device_init(&pdev->wsi_device,
+                             nvk_physical_device_to_handle(pdev),
+@@ -34,6 +69,14 @@
+    if (result != VK_SUCCESS)
+       return result;
+ 
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   if (!sw_present) {
++      pdev->wsi_device.metal.nvk_stage_import = nvk_wsi_stage_import;
++      pdev->wsi_device.metal.nvk_surface_dirty = nvmtl_nvk_surface_dirty;
++      pdev->wsi_device.metal.nvk_copy_image_to_buffer = nvk_wsi_copy_image_to_buffer;
++   }
++#endif
++
+    pdev->wsi_device.supports_scanout = false;
+    pdev->wsi_device.supports_modifiers =
+       pdev->vk.supported_extensions.table.EXT_image_drm_format_modifier;
+diff --git a/src/vulkan/meson.build b/src/vulkan/meson.build
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -73,7 +73,7 @@
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_METAL_EXT'
+   vulkan_wsi_deps += dependency(
+     'appleframeworks',
+-    modules : ['QuartzCore', 'Metal']
++    modules : ['QuartzCore', 'Metal', 'CoreGraphics', 'IOSurface', 'CoreFoundation']
+   )
+ endif
+ 
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -160,6 +160,13 @@
+       void (*cmd_blit_image)(VkCommandBuffer cmd,
+                              const VkBlitImageInfo2 *blit_info,
+                              bool opaque_alpha);
++      /* Direct IOSurface present hooks for NVK on macOS (optional). */
++      void (*nvk_stage_import)(const void *share_rec);
++      uint32_t (*nvk_surface_dirty)(VkDevice device, uint32_t surfaceID, uint32_t plane);
++      VkResult (*nvk_copy_image_to_buffer)(VkDevice device, VkImage src_image,
++                                           VkBuffer dst_buffer,
++                                           uint32_t width, uint32_t height,
++                                           uint32_t dst_bpr);
+    } metal;
+ 
+ 
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -17,9 +17,26 @@
+ #include "wsi_common_metal_layer.h"
+ 
+ #include "vulkan/vulkan_core.h"
++#include "vk_format.h"
+ 
+ #include <assert.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <unistd.h>
+ 
++#define WSI_NVK_SHARE_VERSION 3u
++#define WSI_NVK_IOSURF_CACHE_N 8
++#define WSI_NVK_PRESENT_Q_N 16
++
++struct wsi_nvk_share {
++   uint32_t version;
++   uint32_t surfaceID;
++   uint32_t plane;
++   uint32_t pad;
++   uint64_t size_B;
++};
++
+ struct wsi_metal {
+    struct wsi_interface base;
+ 
+@@ -41,6 +58,7 @@
+ 
+ static const VkPresentModeKHR present_modes[] = {
+    VK_PRESENT_MODE_IMMEDIATE_KHR,
++   VK_PRESENT_MODE_MAILBOX_KHR,
+    VK_PRESENT_MODE_FIFO_KHR,
+ };
+ 
+@@ -59,11 +77,13 @@
+    if (!caps->surfaceCapabilities.currentExtent.width && !caps->surfaceCapabilities.currentExtent.height)
+       caps->surfaceCapabilities.currentExtent.width = caps->surfaceCapabilities.currentExtent.height = UINT32_MAX;
+ 
+-   /* Force recommended 3 drawables, otherwise the OS frame pacing may slow
+-    * down presentation.
++   /* Force recommended 3 drawables on the layer; for NVK's late-acquire
++    * IOSurface path allow up to 6 swapchain images so rendering never stalls
++    * waiting on CAMetalLayer's 3-drawable ring.
+     */
+    caps->surfaceCapabilities.minImageCount = 3;
+-   caps->surfaceCapabilities.maxImageCount = 3;
++   caps->surfaceCapabilities.maxImageCount =
++      (!wsi_device->sw && wsi_device->metal.nvk_copy_image_to_buffer != NULL) ? 6 : 3;
+ 
+    caps->surfaceCapabilities.minImageExtent = (VkExtent2D) { 1, 1 };
+    caps->surfaceCapabilities.maxImageExtent = (VkExtent2D) {
+@@ -337,8 +357,32 @@
+ struct wsi_metal_image {
+    struct wsi_image base;
+    CAMetalDrawable *drawable;
++   bool present_pending;
++   bool uses_iosurf;
++   uint32_t iosurf_sid;
++   void *iosurf_ref;
++   VkBuffer fb_buffer;
++   VkDeviceMemory fb_memory;
++   void *fb_map;
++   uint32_t fb_row_pitch;
++   uint32_t fb_width, fb_height;
++};
++
++struct wsi_metal_iosurf_slot {
++   uint32_t sid;
++   uint32_t width, height, bpr;
++   uint64_t alloc_size;
++   uint64_t last_used;
++   VkBuffer buffer;
++   VkDeviceMemory memory;
+ };
+ 
++struct wsi_metal_present_item {
++   uint32_t image_index;
++   VkFence fence;
++   uint64_t present_id;
++};
++
+ struct wsi_metal_present_info {
+    /* Present info is ref-counted so that, if a lingering present handler is
+     * waiting to execute after the swapchain is freed, we can defer freeing it
+@@ -365,7 +409,19 @@
+ 
+    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
+    bool opaque_composition;
++
++   bool nvk_iosurf_mode;
++   struct wsi_metal_iosurf_slot iosurf_cache[WSI_NVK_IOSURF_CACHE_N];
++   uint64_t iosurf_tick;
+ 
++   pthread_t present_thread;
++   bool present_thread_started;
++   bool present_stop;
++   mtx_t present_mtx;
++   struct u_cnd_monotonic present_cnd;
++   struct wsi_metal_present_item present_q[WSI_NVK_PRESENT_Q_N];
++   uint32_t present_head, present_tail, present_count;
++
+    struct wsi_metal_image images[0];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_metal_swapchain, base.base, VkSwapchainKHR,
+@@ -587,7 +643,335 @@
+    return result;
+ }
+ 
++static struct wsi_metal_iosurf_slot *
++wsi_metal_import_iosurf(struct wsi_metal_swapchain *chain,
++                        uint32_t sid, uint32_t w, uint32_t h,
++                        uint32_t bpr, uint64_t alloc_size);
++
+ static VkResult
++wsi_metal_ensure_fallback(struct wsi_metal_swapchain *chain,
++                          struct wsi_metal_image *image,
++                          uint32_t width, uint32_t height, uint32_t bpp);
++
++static void
++wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id);
++
++static void *
++wsi_metal_present_worker(void *arg)
++{
++   struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)arg;
++   const struct wsi_device *wsi = chain->base.wsi;
++
++   for (;;) {
++      mtx_lock(&chain->present_mtx);
++      while (chain->present_count == 0 && !chain->present_stop)
++         u_cnd_monotonic_wait(&chain->present_cnd, &chain->present_mtx);
++      if (chain->present_count == 0 && chain->present_stop) {
++         mtx_unlock(&chain->present_mtx);
++         break;
++      }
++      struct wsi_metal_present_item item = chain->present_q[chain->present_head];
++      chain->present_head = (chain->present_head + 1) % WSI_NVK_PRESENT_Q_N;
++      chain->present_count--;
++      const bool stopping = chain->present_stop;
++      mtx_unlock(&chain->present_mtx);
++
++      if (stopping) {
++         if (item.present_id != 0 && chain->base.present_wait_enabled) {
++            wsi_metal_retain_present_info(chain->present_info);
++            wsi_metal_present_complete(chain->present_info, item.present_id);
++         }
++         mtx_lock(&chain->present_mtx);
++         chain->images[item.image_index].present_pending = false;
++         u_cnd_monotonic_broadcast(&chain->present_cnd);
++         mtx_unlock(&chain->present_mtx);
++         continue;
++      }
++
++      /* Wait for the GPU frame to finish BEFORE acquiring a CAMetalDrawable
++       * so we never pin one of QuartzCore's 3 drawables across GPU render time. */
++      if (item.fence != VK_NULL_HANDLE)
++         wsi->WaitForFences(chain->base.device, 1, &item.fence, true, ~0ull);
++
++      mtx_lock(&chain->present_mtx);
++      const bool drop =
++         chain->present_stop ||
++         (item.present_id == 0 &&
++          chain->base.present_mode != VK_PRESENT_MODE_FIFO_KHR &&
++          chain->present_count > 0);
++      if (drop) {
++         const bool was_stop = chain->present_stop;
++         chain->images[item.image_index].present_pending = false;
++         u_cnd_monotonic_broadcast(&chain->present_cnd);
++         mtx_unlock(&chain->present_mtx);
++         if (was_stop && item.present_id != 0 && chain->base.present_wait_enabled) {
++            wsi_metal_retain_present_info(chain->present_info);
++            wsi_metal_present_complete(chain->present_info, item.present_id);
++         }
++         continue;
++      }
++      mtx_unlock(&chain->present_mtx);
++
++      CAMetalDrawable *drawable = wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
++      if (drawable) {
++         if (item.present_id != 0 && chain->base.present_wait_enabled) {
++            wsi_metal_retain_present_info(chain->present_info);
++            wsi_metal_layer_add_presented_handler(
++               drawable, wsi_metal_present_complete, chain->present_info,
++               item.present_id);
++         }
++
++         struct wsi_metal_image *image = &chain->images[item.image_index];
++         const uint32_t bpp = vk_format_get_blocksize(chain->vk_format);
++         uint32_t sid = 0, dw = 0, dh = 0, bpr = 0;
++         uint64_t alloc_size = 0;
++         void *iosurf = NULL;
++         struct wsi_metal_iosurf_slot *slot = NULL;
++         bool presented_iosurf = false;
++
++         if (wsi_metal_drawable_iosurface_info(drawable, &sid, &dw, &dh, &bpr, &alloc_size, &iosurf) &&
++             bpp && (bpr % bpp) == 0) {
++            slot = wsi_metal_import_iosurf(chain, sid, dw, dh, bpr, alloc_size);
++         }
++
++         if (slot != NULL) {
++            const uint32_t copy_w = MIN2(chain->extent.width, dw);
++            const uint32_t copy_h = MIN2(chain->extent.height, dh);
++            VkResult res = wsi->metal.nvk_copy_image_to_buffer(
++               chain->base.device, image->base.image, slot->buffer,
++               copy_w, copy_h, bpr);
++            if (res == VK_SUCCESS) {
++               if (wsi->metal.nvk_surface_dirty) {
++                  uint32_t st = wsi->metal.nvk_surface_dirty(chain->base.device, sid, 0);
++                  if (st == 0)
++                     wsi_metal_iosurface_mark_vram(iosurf);
++               }
++               wsi_metal_layer_present(&drawable);
++               wsi_metal_iosurface_release(iosurf);
++               presented_iosurf = true;
++            }
++         }
++
++         if (!presented_iosurf) {
++            wsi_metal_iosurface_release(iosurf);
++            if (wsi_metal_ensure_fallback(chain, image,
++                                          chain->extent.width,
++                                          chain->extent.height,
++                                          bpp ? bpp : 4) == VK_SUCCESS &&
++                wsi->metal.nvk_copy_image_to_buffer(
++                   chain->base.device, image->base.image, image->fb_buffer,
++                   image->fb_width, image->fb_height, image->fb_row_pitch) == VK_SUCCESS) {
++               wsi_metal_layer_blit_and_present(chain->blit_context, &drawable,
++                                                image->fb_map, image->fb_width,
++                                                image->fb_height, image->fb_row_pitch);
++            } else {
++               wsi_metal_release_drawable(drawable);
++            }
++         }
++      } else if (item.present_id != 0 && chain->base.present_wait_enabled) {
++         wsi_metal_retain_present_info(chain->present_info);
++         wsi_metal_present_complete(chain->present_info, item.present_id);
++      }
++
++      mtx_lock(&chain->present_mtx);
++      chain->images[item.image_index].present_pending = false;
++      u_cnd_monotonic_broadcast(&chain->present_cnd);
++      mtx_unlock(&chain->present_mtx);
++   }
++
++   return NULL;
++}
++
++static struct wsi_metal_iosurf_slot *
++wsi_metal_import_iosurf(struct wsi_metal_swapchain *chain,
++                        uint32_t sid, uint32_t w, uint32_t h,
++                        uint32_t bpr, uint64_t alloc_size)
++{
++   const struct wsi_device *wsi = chain->base.wsi;
++   if (!wsi->metal.nvk_stage_import)
++      return NULL;
++
++   for (unsigned k = 0; k < WSI_NVK_IOSURF_CACHE_N; k++) {
++      struct wsi_metal_iosurf_slot *s = &chain->iosurf_cache[k];
++      if (s->buffer != VK_NULL_HANDLE && s->sid == sid &&
++          s->width == w && s->height == h && s->bpr == bpr &&
++          s->alloc_size >= alloc_size) {
++         s->last_used = ++chain->iosurf_tick;
++         return s;
++      }
++   }
++
++   /* Pick an empty slot first, otherwise LRU. Called exclusively from
++    * wsi_metal_present_worker after the previous copy has completed. */
++   unsigned victim = 0;
++   uint64_t oldest = UINT64_MAX;
++   for (unsigned k = 0; k < WSI_NVK_IOSURF_CACHE_N; k++) {
++      if (chain->iosurf_cache[k].buffer == VK_NULL_HANDLE) {
++         victim = k;
++         break;
++      }
++      if (chain->iosurf_cache[k].last_used < oldest) {
++         oldest = chain->iosurf_cache[k].last_used;
++         victim = k;
++      }
++   }
++
++   struct wsi_metal_iosurf_slot *slot = &chain->iosurf_cache[victim];
++   if (slot->buffer != VK_NULL_HANDLE) {
++      wsi->DestroyBuffer(chain->base.device, slot->buffer, &chain->base.alloc);
++      wsi->FreeMemory(chain->base.device, slot->memory, &chain->base.alloc);
++      memset(slot, 0, sizeof(*slot));
++   }
++
++   int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
++   if (fd < 0)
++      return NULL;
++
++   const uint32_t all_bits = wsi->memory_props.memoryTypeCount >= 32
++      ? 0xffffffffu : ((1u << wsi->memory_props.memoryTypeCount) - 1u);
++   const uint32_t mem_type = wsi_select_device_memory_type(wsi, all_bits);
++
++   struct wsi_nvk_share rec = {
++      .version = WSI_NVK_SHARE_VERSION,
++      .surfaceID = sid,
++      .plane = 0,
++      .pad = 0,
++      .size_B = alloc_size,
++   };
++   VkImportMemoryFdInfoKHR imp = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++      .pNext = NULL,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
++      .fd = fd,
++   };
++   VkMemoryAllocateInfo mai = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &imp,
++      .allocationSize = alloc_size,
++      .memoryTypeIndex = mem_type,
++   };
++   VkDeviceMemory mem = VK_NULL_HANDLE;
++   wsi->metal.nvk_stage_import(&rec);
++   VkResult res = wsi->AllocateMemory(chain->base.device, &mai, &chain->base.alloc, &mem);
++   wsi->metal.nvk_stage_import(NULL);
++   if (res != VK_SUCCESS) {
++      close(fd);
++      return NULL;
++   }
++
++   VkBufferCreateInfo bci = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++      .pNext = NULL,
++      .flags = 0,
++      .size = alloc_size,
++      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++   };
++   VkBuffer buf = VK_NULL_HANDLE;
++   if (wsi->CreateBuffer(chain->base.device, &bci, &chain->base.alloc, &buf) != VK_SUCCESS ||
++       wsi->BindBufferMemory(chain->base.device, buf, mem, 0) != VK_SUCCESS) {
++      if (buf != VK_NULL_HANDLE)
++         wsi->DestroyBuffer(chain->base.device, buf, &chain->base.alloc);
++      wsi->FreeMemory(chain->base.device, mem, &chain->base.alloc);
++      return NULL;
++   }
++
++   slot->sid = sid;
++   slot->width = w;
++   slot->height = h;
++   slot->bpr = bpr;
++   slot->alloc_size = alloc_size;
++   slot->last_used = ++chain->iosurf_tick;
++   slot->buffer = buf;
++   slot->memory = mem;
++   return slot;
++}
++
++static VkResult
++wsi_metal_ensure_fallback(struct wsi_metal_swapchain *chain,
++                          struct wsi_metal_image *image,
++                          uint32_t width, uint32_t height, uint32_t bpp)
++{
++   const struct wsi_device *wsi = chain->base.wsi;
++   if (!chain->blit_context)
++      chain->blit_context = wsi_create_metal_layer_blit_context();
++
++   const uint32_t row_pitch = ((width * bpp) + 255u) & ~255u;
++   const uint64_t size = (uint64_t)row_pitch * height;
++   if (image->fb_buffer != VK_NULL_HANDLE &&
++       image->fb_width == width && image->fb_height == height &&
++       image->fb_row_pitch == row_pitch)
++      return VK_SUCCESS;
++
++   if (image->fb_map) {
++      wsi->UnmapMemory(chain->base.device, image->fb_memory);
++      image->fb_map = NULL;
++   }
++   if (image->fb_buffer != VK_NULL_HANDLE) {
++      wsi->DestroyBuffer(chain->base.device, image->fb_buffer, &chain->base.alloc);
++      image->fb_buffer = VK_NULL_HANDLE;
++   }
++   if (image->fb_memory != VK_NULL_HANDLE) {
++      wsi->FreeMemory(chain->base.device, image->fb_memory, &chain->base.alloc);
++      image->fb_memory = VK_NULL_HANDLE;
++   }
++
++   VkBufferCreateInfo bci = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++      .size = size,
++      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++   };
++   VkResult res = wsi->CreateBuffer(chain->base.device, &bci, &chain->base.alloc,
++                                    &image->fb_buffer);
++   if (res != VK_SUCCESS)
++      return res;
++
++   VkMemoryRequirements mr;
++   wsi->GetBufferMemoryRequirements(chain->base.device, image->fb_buffer, &mr);
++   const uint32_t mem_type = wsi_select_memory_type(
++      wsi,
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++      VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
++      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++      mr.memoryTypeBits);
++   VkMemoryAllocateInfo mai = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = mr.size,
++      .memoryTypeIndex = mem_type,
++   };
++   res = wsi->AllocateMemory(chain->base.device, &mai, &chain->base.alloc,
++                             &image->fb_memory);
++   if (res != VK_SUCCESS) {
++      wsi->DestroyBuffer(chain->base.device, image->fb_buffer, &chain->base.alloc);
++      image->fb_buffer = VK_NULL_HANDLE;
++      return res;
++   }
++   res = wsi->BindBufferMemory(chain->base.device, image->fb_buffer, image->fb_memory, 0);
++   if (res != VK_SUCCESS) {
++      wsi->DestroyBuffer(chain->base.device, image->fb_buffer, &chain->base.alloc);
++      wsi->FreeMemory(chain->base.device, image->fb_memory, &chain->base.alloc);
++      image->fb_buffer = VK_NULL_HANDLE;
++      image->fb_memory = VK_NULL_HANDLE;
++      return res;
++   }
++   res = wsi->MapMemory(chain->base.device, image->fb_memory, 0, VK_WHOLE_SIZE,
++                        0, &image->fb_map);
++   if (res != VK_SUCCESS) {
++      wsi->DestroyBuffer(chain->base.device, image->fb_buffer, &chain->base.alloc);
++      wsi->FreeMemory(chain->base.device, image->fb_memory, &chain->base.alloc);
++      image->fb_buffer = VK_NULL_HANDLE;
++      image->fb_memory = VK_NULL_HANDLE;
++      return res;
++   }
++   image->fb_row_pitch = row_pitch;
++   image->fb_width = width;
++   image->fb_height = height;
++   return VK_SUCCESS;
++}
++
++static VkResult
+ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+                                        const VkAcquireNextImageInfoKHR *info,
+                                        uint32_t *image_index)
+@@ -596,6 +980,44 @@
+       (struct wsi_metal_swapchain *)wsi_chain;
+    struct timespec start_time, end_time;
+    struct timespec rel_timeout;
++
++   if (chain->nvk_iosurf_mode) {
++      const bool finite = (info->timeout != UINT64_MAX);
++      if (finite) {
++         timespec_from_nsec(&rel_timeout, info->timeout);
++         clock_gettime(CLOCK_MONOTONIC, &start_time);
++         timespec_add(&end_time, &rel_timeout, &start_time);
++      }
++
++      mtx_lock(&chain->present_mtx);
++      for (;;) {
++         for (uint32_t k = 0; k < chain->base.image_count; k++) {
++            uint32_t idx = (chain->current_image_index + k) % chain->base.image_count;
++            struct wsi_metal_image *image = &chain->images[idx];
++            if (!image->present_pending && !image->base.acquired) {
++               chain->current_image_index = (idx + 1) % chain->base.image_count;
++               *image_index = idx;
++               mtx_unlock(&chain->present_mtx);
++               return VK_SUCCESS;
++            }
++         }
++         if (info->timeout == 0) {
++            mtx_unlock(&chain->present_mtx);
++            return VK_NOT_READY;
++         }
++         if (finite) {
++            int ret = u_cnd_monotonic_timedwait(&chain->present_cnd,
++                                                &chain->present_mtx,
++                                                &end_time);
++            if (ret == thrd_timedout) {
++               mtx_unlock(&chain->present_mtx);
++               return VK_TIMEOUT;
++            }
++         } else {
++            u_cnd_monotonic_wait(&chain->present_cnd, &chain->present_mtx);
++         }
++      }
++   }
+ 
+    timespec_from_nsec(&rel_timeout, info->timeout);
+ 
+@@ -641,7 +1063,7 @@
+    for (uint32_t idx = 0; idx < count; idx++) {
+       struct wsi_metal_image *image = &chain->images[indices[idx]];
+ 
+-      if (!wsi->sw) {
++      if (!wsi->sw && !chain->nvk_iosurf_mode) {
+          /* Free the command buffers recording the drawable present, in case
+           * they retain any references */
+          for (uint32_t queue_idx = 0; queue_idx < queue_count; queue_idx++) {
+@@ -656,6 +1078,10 @@
+          wsi_metal_release_drawable(image->drawable);
+          image->drawable = NULL;
+       }
++      if (image->iosurf_ref) {
++         wsi_metal_iosurface_release(image->iosurf_ref);
++         image->iosurf_ref = NULL;
++      }
+    }
+ 
+    return VK_SUCCESS;
+@@ -666,7 +1092,16 @@
+                                      VkPresentModeKHR mode)
+ {
+    struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
+-   const bool immediate_mode = mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
++   const bool immediate_mode =
++      mode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
++      mode == VK_PRESENT_MODE_MAILBOX_KHR;
++   if (chain->nvk_iosurf_mode) {
++      mtx_lock(&chain->present_mtx);
++      chain->base.present_mode = mode;
++      mtx_unlock(&chain->present_mtx);
++   } else {
++      chain->base.present_mode = mode;
++   }
+    wsi_metal_layer_set_immediate(chain->surface->pLayer, immediate_mode);
+ }
+ 
+@@ -698,14 +1133,45 @@
+ 
+    struct wsi_metal_image *image = &chain->images[image_index];
+ 
+-   if (present_id && wsi_chain->present_wait_enabled) {
++   if (present_id && wsi_chain->present_wait_enabled && !chain->nvk_iosurf_mode) {
+       wsi_metal_retain_present_info(chain->present_info);
+       wsi_metal_layer_add_presented_handler(
+          image->drawable, wsi_metal_present_complete, chain->present_info,
+          present_id);
+    }
+ 
+-   if (wsi_chain->wsi->sw) {
++   if (chain->nvk_iosurf_mode) {
++      const struct wsi_device *wsi = chain->base.wsi;
++      mtx_lock(&chain->present_mtx);
++      /* In IMMEDIATE/MAILBOX mode drop any already-completed superseded frame
++       * so the render thread never stalls waiting on QuartzCore's drawable ring. */
++      if (chain->base.present_mode != VK_PRESENT_MODE_FIFO_KHR) {
++         while (chain->present_count > 0) {
++            struct wsi_metal_present_item *old = &chain->present_q[chain->present_head];
++            if (old->present_id == 0 &&
++                (old->fence == VK_NULL_HANDLE ||
++                 wsi->WaitForFences(chain->base.device, 1, &old->fence, true, 0) == VK_SUCCESS)) {
++               chain->images[old->image_index].present_pending = false;
++               chain->present_head = (chain->present_head + 1) % WSI_NVK_PRESENT_Q_N;
++               chain->present_count--;
++            } else {
++               break;
++            }
++         }
++      }
++      while (chain->present_count == WSI_NVK_PRESENT_Q_N)
++         u_cnd_monotonic_wait(&chain->present_cnd, &chain->present_mtx);
++      chain->present_q[chain->present_tail] = (struct wsi_metal_present_item) {
++         .image_index = image_index,
++         .fence = chain->base.fences[image_index],
++         .present_id = (present_id && wsi_chain->present_wait_enabled) ? present_id : 0,
++      };
++      chain->present_tail = (chain->present_tail + 1) % WSI_NVK_PRESENT_Q_N;
++      chain->present_count++;
++      image->present_pending = true;
++      u_cnd_monotonic_broadcast(&chain->present_cnd);
++      mtx_unlock(&chain->present_mtx);
++   } else if (wsi_chain->wsi->sw) {
+       wsi_metal_layer_blit_and_present(chain->blit_context,
+          &image->drawable,
+          image->base.cpu_map,
+@@ -822,8 +1288,8 @@
+ 
+    VkResult result = wsi_create_image(chain, info, image);
+ 
+-   /* Software backends can just call common and return */
+-   if (wsi->sw || result != VK_SUCCESS)
++   /* Software and direct-IOSurface NVK backends can just call common and return */
++   if (wsi->sw || metal_chain->nvk_iosurf_mode || result != VK_SUCCESS)
+       return result;
+ 
+    /* We perform blit through rendering */
+@@ -845,18 +1311,53 @@
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
+ 
++   if (chain->present_thread_started) {
++      mtx_lock(&chain->present_mtx);
++      chain->present_stop = true;
++      u_cnd_monotonic_broadcast(&chain->present_cnd);
++      mtx_unlock(&chain->present_mtx);
++      pthread_join(chain->present_thread, NULL);
++      chain->present_thread_started = false;
++      u_cnd_monotonic_destroy(&chain->present_cnd);
++      mtx_destroy(&chain->present_mtx);
++   }
++
++   for (unsigned k = 0; k < WSI_NVK_IOSURF_CACHE_N; k++) {
++      struct wsi_metal_iosurf_slot *s = &chain->iosurf_cache[k];
++      if (s->buffer != VK_NULL_HANDLE)
++         chain->base.wsi->DestroyBuffer(chain->base.device, s->buffer, &chain->base.alloc);
++      if (s->memory != VK_NULL_HANDLE)
++         chain->base.wsi->FreeMemory(chain->base.device, s->memory, &chain->base.alloc);
++   }
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       struct wsi_metal_image *image = &chain->images[i];
+       if (image->drawable) {
+          wsi_metal_release_drawable(image->drawable);
+          image->drawable = NULL;
+       }
++      if (image->iosurf_ref) {
++         wsi_metal_iosurface_release(image->iosurf_ref);
++         image->iosurf_ref = NULL;
++      }
++      if (image->fb_map) {
++         chain->base.wsi->UnmapMemory(chain->base.device, image->fb_memory);
++         image->fb_map = NULL;
++      }
++      if (image->fb_buffer != VK_NULL_HANDLE) {
++         chain->base.wsi->DestroyBuffer(chain->base.device, image->fb_buffer, &chain->base.alloc);
++         image->fb_buffer = VK_NULL_HANDLE;
++      }
++      if (image->fb_memory != VK_NULL_HANDLE) {
++         chain->base.wsi->FreeMemory(chain->base.device, image->fb_memory, &chain->base.alloc);
++         image->fb_memory = VK_NULL_HANDLE;
++      }
+ 
+       if (image != VK_NULL_HANDLE)
+          wsi_metal_destroy_image(chain, image);
+    }
+ 
+-   if (chain->base.wsi->sw)
++   if (chain->blit_context)
+       wsi_destroy_metal_layer_blit_context(chain->blit_context);
+ 
+    wsi_metal_release_present_info(chain->present_info);
+@@ -891,7 +1392,8 @@
+    const bool opaque_composition =
+       pCreateInfo->compositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    const bool immediate_mode =
+-      pCreateInfo->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR;
++      pCreateInfo->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
++      pCreateInfo->presentMode == VK_PRESENT_MODE_MAILBOX_KHR;
+ 
+    /* Non-software implementations need to work around a Metal bug
+     * when presenting through Metal4. This is accomplished through
+@@ -899,8 +1401,12 @@
+     * be blitting to the drawable, which means rendering, we can
+     * set the framebuffer only usage.
+     */
+-   const bool layer_opaque = opaque_composition && wsi_device->sw;
+-   const bool framebuffer_only = !wsi_device->sw;
++   const bool nvk_iosurf =
++      !wsi_device->sw &&
++      wsi_device->metal.nvk_stage_import != NULL &&
++      wsi_device->metal.nvk_copy_image_to_buffer != NULL;
++   const bool layer_opaque = opaque_composition && (wsi_device->sw || nvk_iosurf);
++   const bool framebuffer_only = !wsi_device->sw && !nvk_iosurf;
+ 
+    VkResult result = wsi_metal_layer_configure(metal_surface->pLayer,
+       pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+@@ -950,6 +1456,7 @@
+    chain->surface = metal_surface;
+    chain->current_image_index = 0;
+    chain->opaque_composition = opaque_composition;
++   chain->nvk_iosurf_mode = nvk_iosurf;
+ 
+    chain->present_info = wsi_metal_create_present_info();
+    if (chain->present_info == NULL) {
+@@ -957,6 +1464,16 @@
+       goto fail_present_info;
+    }
+ 
++   if (nvk_iosurf) {
++      if (mtx_init(&chain->present_mtx, mtx_plain) != thrd_success ||
++          u_cnd_monotonic_init(&chain->present_cnd) != thrd_success ||
++          pthread_create(&chain->present_thread, NULL, wsi_metal_present_worker, chain) != 0) {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++         goto fail_present_thread;
++      }
++      chain->present_thread_started = true;
++   }
++
+    if (wsi_device->metal.get_mtl4_command_queue) {
+       void *mtl4_queue = wsi_device->metal.get_mtl4_command_queue(chain->base.device);
+       if (mtl4_queue)
+@@ -973,6 +1490,12 @@
+       chain->images[i].drawable = NULL;
+       created_image_count++;
+    }
++
++   /* Switch blit.type after image creation (wsi_metal_create_mem asserts IMAGE_BLIT)
++    * so wsi_common_queue_present skips submitting any blit command buffer on the
++    * graphics queue; present_worker copies asynchronously via NV90B5 Copy Engine. */
++   if (nvk_iosurf)
++      chain->base.blit.type = WSI_SWAPCHAIN_NO_BLIT;
+ 
+    if (is_sw_driver)
+       chain->blit_context = wsi_create_metal_layer_blit_context();
+@@ -985,6 +1508,18 @@
+    for (uint32_t i = 0; i < created_image_count; i++)
+       wsi_metal_destroy_image(chain, &chain->images[i]);
+ 
++   if (chain->present_thread_started) {
++      mtx_lock(&chain->present_mtx);
++      chain->present_stop = true;
++      u_cnd_monotonic_broadcast(&chain->present_cnd);
++      mtx_unlock(&chain->present_mtx);
++      pthread_join(chain->present_thread, NULL);
++      chain->present_thread_started = false;
++      u_cnd_monotonic_destroy(&chain->present_cnd);
++      mtx_destroy(&chain->present_mtx);
++   }
++
++fail_present_thread:
+    wsi_metal_release_present_info(chain->present_info);
+ 
+ fail_present_info:
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -67,4 +67,19 @@
+ wsi_metal_layer_remove_queue_resident(const CAMetalLayer *metal_layer,
+    void *mtl4_command_queue);
+ 
++bool
++wsi_metal_drawable_iosurface_info(CAMetalDrawable *drawable_ptr,
++                                  uint32_t *out_sid,
++                                  uint32_t *out_width,
++                                  uint32_t *out_height,
++                                  uint32_t *out_bpr,
++                                  uint64_t *out_alloc_size,
++                                  void **out_iosurface);
++
++void
++wsi_metal_iosurface_mark_vram(void *iosurface_ptr);
++
++void
++wsi_metal_iosurface_release(void *iosurface_ptr);
++
+ #endif // WSI_COMMON_METAL_LAYER_H
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -10,6 +10,8 @@
+ 
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <Metal/Metal.h>
++#import <IOSurface/IOSurface.h>
++#import <CoreFoundation/CoreFoundation.h>
+ 
+ void
+ wsi_metal_layer_size(const CAMetalLayer *metal_layer,
+@@ -167,7 +169,8 @@
+       metal_layer.allowsNextDrawableTimeout = YES;
+       metal_layer.framebufferOnly = framebuffer_only;
+ 
+-      metal_layer.maximumDrawableCount = image_count;
++      uint32_t layer_drawables = image_count < 2 ? 2 : (image_count > 3 ? 3 : image_count);
++      metal_layer.maximumDrawableCount = layer_drawables;
+       metal_layer.drawableSize = (CGSize){.width = width, .height = height};
+       metal_layer.opaque = enable_opaque;
+       metal_layer.displaySyncEnabled = !enable_immediate;
+@@ -395,3 +398,81 @@
+    }
+ #endif
+ }
++
++typedef struct { uint32_t magic, seed, gen; } nvk_wsi_vram_tag;
++#define NVK_WSI_VRAM_MAGIC 0x564d5634u
++
++bool
++wsi_metal_drawable_iosurface_info(CAMetalDrawable *drawable_ptr,
++                                  uint32_t *out_sid,
++                                  uint32_t *out_width,
++                                  uint32_t *out_height,
++                                  uint32_t *out_bpr,
++                                  uint64_t *out_alloc_size,
++                                  void **out_iosurface)
++{
++   if (!drawable_ptr || !out_sid || !out_width || !out_height || !out_bpr ||
++       !out_alloc_size || !out_iosurface)
++      return false;
++
++   @autoreleasepool {
++      id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)drawable_ptr;
++      id<MTLTexture> tex = drawable.texture;
++      IOSurfaceRef surf = tex ? [tex iosurface] : NULL;
++      if (!surf)
++         return false;
++
++      const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
++      const uint32_t w = (uint32_t)IOSurfaceGetWidth(surf);
++      const uint32_t h = (uint32_t)IOSurfaceGetHeight(surf);
++      const uint32_t bpr = (uint32_t)IOSurfaceGetBytesPerRow(surf);
++      const uint64_t alloc_size = (uint64_t)IOSurfaceGetAllocSize(surf);
++      if (!sid || !w || !h || !bpr || !alloc_size)
++         return false;
++
++      *out_sid = sid;
++      *out_width = w;
++      *out_height = h;
++      *out_bpr = bpr;
++      *out_alloc_size = alloc_size;
++      *out_iosurface = (void *)CFRetain(surf);
++      return true;
++   }
++}
++
++void
++wsi_metal_iosurface_mark_vram(void *iosurface_ptr)
++{
++   if (!iosurface_ptr)
++      return;
++
++   @autoreleasepool {
++      IOSurfaceRef surf = (IOSurfaceRef)iosurface_ptr;
++      CFStringRef key = CFSTR("NVMTLVramAt:p0");
++      uint32_t gen = 1;
++      CFTypeRef prev = IOSurfaceCopyValue(surf, key);
++      if (prev) {
++         nvk_wsi_vram_tag t = { 0, 0, 0 };
++         if (CFGetTypeID(prev) == CFDataGetTypeID() &&
++             CFDataGetLength((CFDataRef)prev) == (CFIndex)sizeof(t)) {
++            memcpy(&t, CFDataGetBytePtr((CFDataRef)prev), sizeof(t));
++            if (t.magic == NVK_WSI_VRAM_MAGIC)
++               gen = t.gen + 1;
++         }
++         CFRelease(prev);
++      }
++      nvk_wsi_vram_tag out = { NVK_WSI_VRAM_MAGIC, (uint32_t)IOSurfaceGetSeed(surf), gen };
++      CFDataRef data = CFDataCreate(NULL, (const UInt8 *)&out, sizeof(out));
++      if (data) {
++         IOSurfaceSetValue(surf, key, data);
++         CFRelease(data);
++      }
++   }
++}
++
++void
++wsi_metal_iosurface_release(void *iosurface_ptr)
++{
++   if (iosurface_ptr)
++      CFRelease((IOSurfaceRef)iosurface_ptr);
++}

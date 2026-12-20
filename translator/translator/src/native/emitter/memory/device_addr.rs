@@ -1,5 +1,15 @@
 use super::*;
 
+fn no_half_words() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVMTL_NO_HALF_WORDS").is_some())
+}
+
+fn no_const_nonwritable() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVMTL_NO_CONST_NONWRITABLE").is_some())
+}
+
 impl Emitter {
     pub(in crate::native::emitter) fn emit_raw_load(
         &mut self,
@@ -56,7 +66,7 @@ impl Emitter {
                     && lanes % 2 == 0
                     && self.raw_byte_array_root_len(raw).is_none()
                     && self.raw_word_access_can_use_word_index(raw, extra, access_align)
-                    && std::env::var_os("NVMTL_NO_HALF_WORDS").is_none()
+                    && !no_half_words()
                 {
                     let first = self.emit_raw_word_index_for_access(
                         raw,
@@ -496,7 +506,7 @@ impl Emitter {
     }
 
     fn nonwritable_psb_wrapper(&mut self, ty: &LlType) -> Result<Option<Word>, String> {
-        if !self.constant_space_load || std::env::var_os("NVMTL_NO_CONST_NONWRITABLE").is_some() {
+        if !self.constant_space_load || no_const_nonwritable() {
             return Ok(None);
         }
         let plain = |t: &LlType| {

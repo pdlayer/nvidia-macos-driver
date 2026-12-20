@@ -283,6 +283,7 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
 @interface NVMTLTexture () { @public NSString *_label; MTLResourceOptions _ropt; BOOL _shareable; BOOL _fbo;
   MTLTextureSwizzleChannels _swz; BOOL _hasSwz; void *_swzView;
   void *_tbView, *_tbAlias; BOOL _tbStorage;
+  NSMutableDictionary *_tbViews;
   int _resRefs;
   int _nviews;
   int _rstate;

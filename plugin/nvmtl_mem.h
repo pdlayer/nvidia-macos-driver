@@ -12,11 +12,33 @@
 #include <string.h>
 
 typedef struct { const void *mem; uint64_t base, size, seq, died; uint32_t type; char kind[40]; } nvmtl_mm_entry;
-typedef struct { nvmtl_mm_entry *e; uint32_t n, cap; uint64_t live, unbased; } nvmtl_mm_state;
+typedef struct { nvmtl_mm_entry *e; uint32_t n, cap; uint64_t live, unbased; uint32_t *ht, htcap; } nvmtl_mm_state;
 typedef struct { const void *img, *mem; uint64_t off; } nvmtl_mb_entry;
 enum { NVMTL_MB_N = 4096 };
 typedef struct { nvmtl_mb_entry e[NVMTL_MB_N]; uint32_t n; } nvmtl_mb_state;   /* the last image binds: image -> memory + offset */
 
+/* Pointer -> newest record index + 1, open addressing. The history keeps every record (a fault report resolves an old
+   address after its memory died or its handle was reused), but the hot lookup nvmtl_mm_by_mem (called on every
+   vkAllocateMemory/vkFreeMemory) must not walk the whole ever-growing table. No deletion: a reused handle overwrites
+   its slot with the newest index, exactly what the old backward scan returned. */
+static inline uint32_t nvmtl_mm_hash(const void *mem)
+{
+    uint64_t x = (uint64_t)(uintptr_t)mem;
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33;
+    return (uint32_t)x;
+}
+static inline int nvmtl_mm_rehash(nvmtl_mm_state *s, uint32_t cap)
+{
+    uint32_t *nt = (uint32_t *)calloc(cap, sizeof *nt);
+    if (!nt) return 0;
+    for (uint32_t i = 0; i < s->n; i++) {
+        uint32_t j = nvmtl_mm_hash(s->e[i].mem) & (cap - 1);
+        while (nt[j] && s->e[nt[j] - 1].mem != s->e[i].mem) j = (j + 1) & (cap - 1);
+        nt[j] = i + 1;
+    }
+    free(s->ht); s->ht = nt; s->htcap = cap;
+    return 1;
+}
 /* "ALIVE" or "DIED at seq N" */
 static inline const char *nvmtl_mm_liveness(uint64_t died, char *buf, size_t cap) { if (died) snprintf(buf, cap, "DIED at seq %llu", (unsigned long long)died); else snprintf(buf, cap, "ALIVE"); return buf; }
 static inline uint32_t nvmtl_mm_add(nvmtl_mm_state *s, const void *mem, uint64_t base, uint64_t size, uint32_t type, const char *kind, uint64_t seq)
@@ -26,12 +48,30 @@ static inline uint32_t nvmtl_mm_add(nvmtl_mm_state *s, const void *mem, uint64_t
     nvmtl_mm_entry *e = &s->e[s->n++];
     e->mem = mem; e->base = base; e->size = size; e->type = type; e->seq = seq; e->died = 0; snprintf(e->kind, sizeof e->kind, "%s", kind ? kind : "?");
     s->live++; if (!base) s->unbased++;
+    if (!s->ht || (uint64_t)s->n * 10 >= (uint64_t)s->htcap * 7) {
+        uint32_t cap = s->htcap ? s->htcap : 1024;
+        while ((uint64_t)s->n * 10 >= (uint64_t)cap * 7) cap *= 2;
+        if (!nvmtl_mm_rehash(s, cap)) { free(s->ht); s->ht = NULL; s->htcap = 0; }   /* out of memory: linear fallback */
+    } else {
+        uint32_t j = nvmtl_mm_hash(mem) & (s->htcap - 1);
+        while (s->ht[j] && s->e[s->ht[j] - 1].mem != mem) j = (j + 1) & (s->htcap - 1);
+        s->ht[j] = s->n;
+    }
     return s->n;
 }
 /* the newest record of a memory handle, live or dead (handles are reused by the driver) */
 static inline nvmtl_mm_entry *nvmtl_mm_by_mem(const nvmtl_mm_state *s, const void *mem)
 {
     if (!mem) return NULL;
+    if (s->ht && s->htcap) {
+        uint32_t j = nvmtl_mm_hash(mem) & (s->htcap - 1);
+        while (s->ht[j]) {
+            nvmtl_mm_entry *e = &s->e[s->ht[j] - 1];
+            if (e->mem == mem) return e;
+            j = (j + 1) & (s->htcap - 1);
+        }
+        return NULL;
+    }
     for (uint32_t i = s->n; i-- > 0;) if (s->e[i].mem == mem) return &s->e[i];
     return NULL;
 }

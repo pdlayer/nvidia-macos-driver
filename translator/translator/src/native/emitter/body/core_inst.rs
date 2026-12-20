@@ -1,6 +1,11 @@
 use super::*;
 use crate::native::emitter::ops::bfloat_lanes;
 
+fn devhandle_trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVMTL_DEVHANDLE_TRACE").is_some())
+}
+
 impl Emitter {
     pub(in crate::native::emitter) fn emit_body_inst(
         &mut self,
@@ -2092,7 +2097,7 @@ impl Emitter {
         // how (or whether) to emit a defining instruction. Several branches record a fact and return
         // without defining it, which is how the ray-query lowering ends up reading an id that nothing
         // defines. Naming the branch each load takes is what says which one did it.
-        if std::env::var_os("NVMTL_DEVHANDLE_TRACE").is_some() {
+        if devhandle_trace_on() {
             if let LlValue::Local(p) = &load.ptr.value {
                 let branch = if self.selected_access_trees.contains_key(p) {
                     "selected_access_tree"
@@ -2181,7 +2186,7 @@ impl Emitter {
                     // acceleration structure operand this way — then reports "defined nowhere in the
                     // module". Printing the name says which value took this path instead of the BDA
                     // address path below, which does emit a real 64-bit load.
-                    if std::env::var_os("NVMTL_DEVHANDLE_TRACE").is_some() {
+                    if devhandle_trace_on() {
                         eprintln!(
                             "[devhandle] {name} -> fact id={result} slot={slot} sampler={sampler} \
                              (no instruction defines id={result})"
@@ -2458,6 +2463,15 @@ impl Emitter {
                     return Ok(());
                 }
                 if self.emit_scalar_array_as_vector_load(
+                    result,
+                    &pointee,
+                    &result_ty,
+                    ptr,
+                    instructions,
+                )? {
+                    return Ok(());
+                }
+                if self.emit_scalar_struct_as_vector_load(
                     result,
                     &pointee,
                     &result_ty,

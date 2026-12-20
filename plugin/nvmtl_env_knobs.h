@@ -53,7 +53,9 @@ static inline int nvmtl_env_knob_always_kept(const char *kv)
 static inline int nvmtl_process_env_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_PROCESS_ENV"); on = e && !strcmp(e, "1") && !nvmtl_env_privileged(); }
+    // Re-check while 0: the first call can come from a +load before nvmtl_conf_settle has read nvrm610.conf, and
+    // caching that 0 kept NVMTL_PROCESS_ENV=1 set by the conf file from ever enabling this process's log.
+    if (on != 1) { const char *e = getenv("NVMTL_PROCESS_ENV"); on = e && !strcmp(e, "1") && !nvmtl_env_privileged(); }
     return on;
 }
 

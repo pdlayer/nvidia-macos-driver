@@ -14,13 +14,26 @@
 
 #define NVMTL_IC_SLOTS 128
 #define NVMTL_IC_PAYLOAD 160
+/* The size NVRMFB charges a grant (kexts/NVRMFB/fb/nvrm-vram-class.h: 64 KiB alignment, then a 512 KiB..16 MiB
+   power-of-two class on a small BAR1). Accounting the requested bytes instead of these undercounted a 1080p surface
+   by half: row*h is 7.9 MiB, but the kernel holds an 8 MiB class for it. */
+static inline size_t nvmtl_ic_round(size_t need)
+{
+    const size_t kMin = 512u << 10, kMax = 16u << 20;
+    if (need > (size_t)-1 - 0xFFFFu) return need;
+    size_t w = (need + 0xFFFFu) & ~(size_t)0xFFFFu;
+    if (w > kMax) return w;
+    size_t c = kMin;
+    while (c < w) c <<= 1;
+    return c;
+}
 typedef struct {
-    uint32_t sid; size_t need; uint64_t cookie;
+    uint32_t sid; size_t need; size_t acct; uint64_t cookie;
     uintptr_t id;                       /* identity of the handle (its buffer pointer); 0 = slot free */
     unsigned char payload[NVMTL_IC_PAYLOAD];
     int refs, stale; uint64_t idle_since;
 } nvmtl_ic_slot;
-typedef struct { nvmtl_ic_slot s[NVMTL_IC_SLOTS]; } nvmtl_ic;
+typedef struct { nvmtl_ic_slot s[NVMTL_IC_SLOTS]; size_t total; } nvmtl_ic;
 
 /* A live, unexpired entry for this surface and size whose cookie matches: its refcount goes up and its payload is copied
    out (1). An entry whose cookie no longer matches belongs to a reused surface id: it is marked stale, so it is never
@@ -50,12 +63,36 @@ static inline int nvmtl_ic_insert(nvmtl_ic *c, uint32_t sid, size_t need, uint64
         for (int i = 0; i < NVMTL_IC_SLOTS; i++) if (!c->s[i].refs && c->s[i].idle_since < oldest) { oldest = c->s[i].idle_since; slot = i; }
         if (slot < 0) return 0;
         *evicted_id = c->s[slot].id; memcpy(evicted, c->s[slot].payload, NVMTL_IC_PAYLOAD);
+        if (c->total >= c->s[slot].acct) c->total -= c->s[slot].acct; else c->total = 0;
     }
     nvmtl_ic_slot *e = &c->s[slot];
     memset(e, 0, sizeof *e);
-    e->sid = sid; e->need = need; e->cookie = cookie; e->id = id; e->refs = 1;
+    e->sid = sid; e->need = need; e->acct = nvmtl_ic_round(need); e->cookie = cookie; e->id = id; e->refs = 1;
     memcpy(e->payload, payload, n < NVMTL_IC_PAYLOAD ? n : NVMTL_IC_PAYLOAD);
+    c->total += e->acct;
     return 1;
+}
+/* Gives up idle entries, least recently used first, until the bytes held by the table are at most `cap`. A live entry
+   (one a wrapper still holds) is never taken. Evicted payloads go to out[0..max), for the caller to destroy outside its
+   lock. Returns how many. */
+static inline int nvmtl_ic_trim(nvmtl_ic *c, size_t cap, unsigned char (*out)[NVMTL_IC_PAYLOAD], int max)
+{
+    int n = 0;
+    while (c->total > cap && n < max) {
+        int pick = -1; uint64_t oldest = UINT64_MAX;
+        for (int i = 0; i < NVMTL_IC_SLOTS; i++) {
+            nvmtl_ic_slot *e = &c->s[i];
+            if (!e->id || e->refs) continue;
+            if (e->stale) { pick = i; break; }
+            if (e->idle_since < oldest) { oldest = e->idle_since; pick = i; }
+        }
+        if (pick < 0) break;
+        nvmtl_ic_slot *e = &c->s[pick];
+        memcpy(out[n++], e->payload, NVMTL_IC_PAYLOAD);
+        if (c->total >= e->acct) c->total -= e->acct; else c->total = 0;
+        memset(e, 0, sizeof *e);
+    }
+    return n;
 }
 /* A wrapper lets go of the import with identity `id`. 0 = the cache does not know it (the caller destroys it).
    1 = the cache keeps it. 2 = it was stale and this was its last wrapper: copied to `gone`, the caller destroys it. */
@@ -68,7 +105,9 @@ static inline int nvmtl_ic_release(nvmtl_ic *c, uintptr_t id, uint64_t now, void
         if (e->refs) return 1;
         e->idle_since = now;
         if (!e->stale) return 1;
-        memcpy(gone, e->payload, NVMTL_IC_PAYLOAD); memset(e, 0, sizeof *e);
+        memcpy(gone, e->payload, NVMTL_IC_PAYLOAD);
+        if (c->total >= e->acct) c->total -= e->acct; else c->total = 0;
+        memset(e, 0, sizeof *e);
         return 2;
     }
     return 0;
@@ -82,7 +121,9 @@ static inline int nvmtl_ic_expire(nvmtl_ic *c, uint64_t now, uint64_t idle_ns, i
         nvmtl_ic_slot *e = &c->s[i];
         if (!e->id || e->refs) continue;
         if (!(all || e->stale || (now >= e->idle_since && now - e->idle_since > idle_ns))) continue;
-        memcpy(out[n++], e->payload, NVMTL_IC_PAYLOAD); memset(e, 0, sizeof *e);
+        memcpy(out[n++], e->payload, NVMTL_IC_PAYLOAD);
+        if (c->total >= e->acct) c->total -= e->acct; else c->total = 0;
+        memset(e, 0, sizeof *e);
     }
     return n;
 }
