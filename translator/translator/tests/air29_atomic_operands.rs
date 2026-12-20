@@ -45,3 +45,11 @@ fn the_air29_atomic_kernel_with_the_extra_operand_translates() {
 fn both_toolchains_lower_the_same_kernel_to_the_same_structure() {
     assert_eq!(shape(&asm(V28).unwrap()), shape(&asm(V29).unwrap()));
 }
+
+#[test]
+fn the_air28_atomic_kernel_without_the_volatile_operand_translates() {
+    let no_volatile = V28.replace(", i1 true)", ")").replace(", i1)", ")");
+    let a = asm(&no_volatile).expect("atomics without the volatile flag translate");
+    assert!(a.contains("OpAtomicIAdd") && a.contains("OpAtomicCompareExchange") && a.contains("OpAtomicLoad"), "{a}");
+    assert_eq!(shape(&a), shape(&asm(V28).unwrap()));
+}

@@ -511,6 +511,8 @@ impl Emitter {
             n if n == base + 1 => {
                 matches!(call.args[n - 2].ty, LlType::Int(32)) && matches!(call.args[n - 1].ty, LlType::Int(1))
             }
+            // The first AIR versions carried no trailing volatile flag, so the call ends at the i32 scope.
+            n if base > 0 && n == base - 1 => matches!(call.args[n - 1].ty, LlType::Int(32)),
             _ => false,
         }
     }

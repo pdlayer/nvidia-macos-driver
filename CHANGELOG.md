@@ -26,6 +26,7 @@
 
 #### Translator
 - Add scalar-struct-to-vector load lowering so vector loads through pointers to scalar-field structs become per-field extracts, bitcasts, and vectors; add `scalar_struct_vector_load.rs`.
+- Accept the older atomic intrinsic form without the trailing volatile flag (for example `air.atomic.global.add.u.i32(ptr, value, order, scope)`), which Roblox's precompiled AIR uses; add a translator test for that form.
 - Cache frequently checked translator environment flags (`NVMTL_DEVHANDLE_TRACE`, `NVMTL_NO_HALF_WORDS`, `NVMTL_NO_CONST_NONWRITABLE`, `NVMTL_NO_AIR_ALIGN`) with `OnceLock`.
 
 ### Changed
