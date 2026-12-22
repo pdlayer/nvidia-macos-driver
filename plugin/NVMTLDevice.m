@@ -474,7 +474,7 @@ static bool nvmtl_loadable_root_only(const char *path)
 static bool nvmtl_nvencvt_selected(const char *sel, const char *me, const char *gen)
 {
     if (sel && !strcmp(sel, "0")) return false;
-    if (!sel || !*sel) return gen && (nvmtl_gen_is(gen, "Ada") || nvmtl_gen_is(gen, "Ampere"));
+    if (!sel || !*sel) return gen && (nvmtl_gen_is(gen, "Ada") || nvmtl_gen_is(gen, "Ampere") || nvmtl_gen_is(gen, "Turing"));
     if (!strcmp(sel, "1")) return true;
     char list[512]; strlcpy(list, sel, sizeof list);   // a process list, so one app can be moved over at a time
     for (char *t = strtok(list, ", :"); t; t = strtok(NULL, ", :")) if (!strcmp(t, me)) return true;

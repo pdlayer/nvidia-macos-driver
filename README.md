@@ -12,6 +12,7 @@
   - Start the first system-RAM buffer pool block at 4 MB instead of 32 MB (`NVMTL_POOL_MAX` on first allocation, 32 MB for subsequent blocks) to cut startup stalls and RSS in lightweight processes / System Settings extensions.
   - Add `VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT` to post-copy texture barriers and honor `nvmtl_surfin_ordered_on()` in region/mip uploads.
   - Auto-enable `schedule-after-publish` (`mode=1`) for Electron/CEF/ANGLE apps to eliminate UI flickering/artifacts during long sessions.
+  - Enable `libnvencvt.dylib` (newer VideoToolbox hardware NVDEC/NVENC) by default on Turing GPUs (fixes Discord H.265 stream hangs / error 2012).
   - Add BAR1 surface-import budget gating, rounded-class import accounting, parked BAR1 buffer expiry/draining, WindowServer private-image/backing cache controls, deferred host-page uploads with lease tracking, and user-interactive QoS for WindowServer's execution queue.
 - **NVK Metal WSI (`nvk/nvk-metal-wsi.patch`):**
   - Direct IOSurface presentation worker with late `CAMetalDrawable` acquisition, Copy Engine staging, non-FIFO frame dropping, IOSurface cache, and blit fallback.
