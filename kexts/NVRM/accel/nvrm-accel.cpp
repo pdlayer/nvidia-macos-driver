@@ -1274,7 +1274,8 @@ void NVResource::free()
 
 // 1 = a surface keeps its VRAM across the family's deallocPhysical/allocPhysical (see deallocPhysical).
 static int gVmSticky = 1;
-static SInt64 gCntVmParked, gCntVmUnparked, gCntVmParkReleased;
+static int gVmMinBytes = 262144; // 256 KiB: keep tiny surfaces out of small BAR1 (avoids 512 KiB size-class rounding)
+static SInt64 gCntVmParked, gCntVmUnparked, gCntVmParkReleased, gCntVmSkippedSmall;
 
 bool NVVidMemory::allocPhysical()
 {
@@ -1303,6 +1304,11 @@ bool NVVidMemory::allocPhysical()
             return true;
         }
         releaseParked();   // the resource grew: its old VRAM cannot hold it
+    }
+
+    if (gVmMinBytes > 0 && want < (unsigned long long)gVmMinBytes) {
+        OSAddAtomic64(1, &gCntVmSkippedSmall);
+        return false;
     }
 
     struct NVRMVramRequest r;
@@ -1672,6 +1678,8 @@ NVACCEL_CNT(nvaccel_vm_alloc_bytes,   gCntVmAllocBytes,   "bytes of VRAM granted
 NVACCEL_CNT(nvaccel_vm_dealloc,       gCntVmDealloc,      "NVVidMemory::deallocPhysical calls with a handle");
 NVACCEL_CNT(nvaccel_vm_dealloc_bytes, gCntVmDeallocBytes, "bytes of VRAM given back by NVVidMemory");
 NVACCEL_CNT(nvaccel_vm_refused,       gCntVmRefused,      "allocPhysical refused by the framebuffer");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_min_bytes, CTLFLAG_RW | CTLFLAG_LOCKED, &gVmMinBytes, 0, "minimum surface size in bytes allowed into BAR1 (0 = no floor)");
+NVACCEL_CNT(nvaccel_vm_skipped_small, gCntVmSkippedSmall, "allocPhysical skipped because size < nvaccel_vm_min_bytes");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_sticky, CTLFLAG_RW | CTLFLAG_LOCKED, &gVmSticky, 0, "1 = a surface keeps its VRAM across the family's dealloc/alloc (the memory the plugin draws into)");
 NVACCEL_CNT(nvaccel_vm_parked,        gCntVmParked,       "VRAM kept when the family freed a surface's VRAM");
 NVACCEL_CNT(nvaccel_vm_unparked,      gCntVmUnparked,     "allocations answered with the surface's kept VRAM");
@@ -1869,6 +1877,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc);       sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc);     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_refused);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_min_bytes);   sysctl_register_oid(&sysctl__debug_nvaccel_vm_skipped_small);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_sticky);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_parked);      sysctl_register_oid(&sysctl__debug_nvaccel_vm_unparked);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_park_released);
@@ -2124,7 +2133,7 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
     const volatile unsigned short *valid = *(unsigned short *volatile const *)(r + kNvResValid);
     const unsigned long long want = *(const volatile unsigned long long *)((const unsigned char *)vm + 0x40);
     if (vm->fScanout || r[kNvResType] != 0xc0 || (flags & 0x8000) || !valid || plane > 15 ||
-        !want || vm->fParkBytes < want || !vm->fParkPhys || !vm->fParkKva)
+        !want || vm->fParkBytes < want || !vm->fParkPhys)
         return true;  // Preserve the original refusal and CPU-copy fallback.
     void *const handle = vm->fParkHandle;
     void *const mapping = vm->fParkKva;

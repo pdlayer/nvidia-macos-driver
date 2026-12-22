@@ -33,6 +33,9 @@ static inline unsigned long long nvrmfb_scanout_floor(unsigned long long barLen,
 {
     const unsigned long long k4 = nvrmfb_scanout_bytes(kNvrmFbReserveFloorW, kNvrmFbReserveFloorH, align);
     if (!barLen || barLen >= (1ull << 30)) return k4;
+    // On a 256 MB (or smaller) non-ReBAR window, do not waste 32 MB on a 4K reserve when the panel is 1080p:
+    // modes/boot still reserve what the actual display mode list requires.
+    if (barLen <= (256ull << 20)) return nvrmfb_scanout_bytes(1920, 1200, align);
     const unsigned long long cursor = 256ull * 256 * 4, quarter = barLen / 4;   // the 256x256 cursor each head also holds
     const unsigned long long n = heads ? heads : 1;
     if ((k4 + cursor) * n <= quarter) return k4;

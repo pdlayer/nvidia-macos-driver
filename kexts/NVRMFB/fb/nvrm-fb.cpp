@@ -4919,6 +4919,8 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_budget_bytes, CTLFLAG_RD | CTLFLAG_LOC
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_mapped_bytes,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramMappedBytes,  "the BAR1 budget counter, live");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_display_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramDisplayBytes, "scanout+cursor the framebuffer itself maps into BAR1");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_display_aware, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramDisplayAware, 0, "1 = the accel budget reserves the BAR1 the display holds; 0 = the old fixed fraction");
+static int gVramUnmapBar1 = 1;
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_unmap_bar1, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramUnmapBar1, 0, "1 = unmap surface VRAM from BAR1 right after zeroing on small BAR1 (uses full GPU VRAM instead of 256 MB BAR1)");
 static struct NVRMVramRequest gVramTest[256]; static int gVramTestN; static int gVramTestMode;
 static int nvrmfb_vramtest_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -4997,6 +4999,7 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_rm);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmap_bar1);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_n); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_max);
@@ -5013,6 +5016,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     NvU64 want = 0;
     SInt64 budget = 0, before = 0;
     struct NvKmsKapiMemory *mem = nullptr; void *kva = nullptr; NvU64 phys = 0;
+    bool unmapBar1 = false;
     {
     NVRMDisplayGate gate; if (!gate.valid()) return false;
     nvrmfbInstallSysctl();
@@ -5020,9 +5024,10 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     if (!fKms || !fDev) { FBLOG("nvAllocVram: no NVKMS device yet"); return false; }
     want = (r->size + 0xFFFFull) & ~0xFFFFull;
     if (!want) return false;
-    if (fBarLen && fBarLen <= (512ull << 20)) want = nvrmVramSizeClass(want);   // few hole sizes in a small window (see nvrm-vram-class.h)
+    unmapBar1 = gVramUnmapBar1 && fBarLen && fBarLen <= (512ull << 20);
+    if (!unmapBar1 && fBarLen && fBarLen <= (512ull << 20)) want = nvrmVramSizeClass(want);   // few hole sizes in a small window (see nvrm-vram-class.h)
 
-    budget = (SInt64)nvrmSurfaceBudget(fBarLen, gVramDisplayBytes);
+    budget = unmapBar1 ? (SInt64)(1024ull << 20) : (SInt64)nvrmSurfaceBudget(fBarLen, gVramDisplayBytes);
     gVramBudgetBytes = budget;
     // Parked blocks keep their BAR1 mapping (see below), so they count against the budget. On a 256 MB BAR1 (every
     // GTX 16, boards without Resizable BAR) the park ceiling is the smaller one, so surfaces keep most of the budget.
@@ -5142,7 +5147,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
             continue;
         }
         mem = m; kva = k; phys = p;
-        if (fBar1Base && p >= fBar1Base) nvrmHolesAdd(&gVramHoles, p - fBar1Base, want);
+        if (!unmapBar1 && fBar1Base && p >= fBar1Base) nvrmHolesAdd(&gVramHoles, p - fBar1Base, want);
     }
     if (!mem) {
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
@@ -5176,17 +5181,24 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
               "the aperture is not live; refusing to hand this out",
               (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
-        if (fBar1Base && phys >= fBar1Base) nvrmHolesRemove(&gVramHoles, phys - fBar1Base, want);
+        if (!unmapBar1 && fBar1Base && phys >= fBar1Base) nvrmHolesRemove(&gVramHoles, phys - fBar1Base, want);
         fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
         fKms->freeMemory(fDev, mem);
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
         return false;
     }
 
+    // Small-BAR1 architectural fix: surface VRAM is imported by RM handle (NV04_SHARE), paged off via Copy Engine,
+    // and scanned out via NVKMS handle — it does not need to stay CPU-mapped in the 256 MB BAR1 window after zeroing.
+    if (unmapBar1 && kva) {
+        fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+        kva = nullptr;
+    }
+
     const UInt64 allocationCookie = gAllocations.insert(mem, want);
     if (!allocationCookie) {
-        if (fBar1Base && phys >= fBar1Base) nvrmHolesRemove(&gVramHoles, phys - fBar1Base, want);
-        fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+        if (!unmapBar1 && fBar1Base && phys >= fBar1Base) nvrmHolesRemove(&gVramHoles, phys - fBar1Base, want);
+        if (kva) fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
         fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes); return false;
     }
     r->allocationCookie = allocationCookie;
@@ -5210,9 +5222,11 @@ bool NVRMNVDAFramebuffer::vramRelease(struct NVRMVramRequest *r)
     if (!mem || !fKms || !fDev) return false;
     if (!gAllocations.remove(mem, r->allocationCookie)) return false;
     advanceFlipEpoch();   // every cached surface made before this free stops matching (see gFlipEpoch)
-    if (r->kva) fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, r->kva);
+    if (r->kva) {
+        fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, r->kva);
+        if (fBar1Base && r->phys >= fBar1Base && r->actualSize) nvrmHolesRemove(&gVramHoles, r->phys - fBar1Base, r->actualSize);
+    }
     fKms->freeMemory(fDev, mem);
-    if (fBar1Base && r->phys >= fBar1Base && r->actualSize) nvrmHolesRemove(&gVramHoles, r->phys - fBar1Base, r->actualSize);
     if (r->actualSize) OSAddAtomic64(-(SInt64)r->actualSize, &gVramMappedBytes);
     OSAddAtomic64(1, &gCntRelease); OSAddAtomic64((SInt64)r->actualSize, &gCntReleaseBytes);
     r->handle = nullptr; r->kva = nullptr; r->phys = 0; r->actualSize = 0; r->allocationCookie = 0;
