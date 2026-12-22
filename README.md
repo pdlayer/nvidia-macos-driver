@@ -1,4 +1,24 @@
-# NullMoth NVIDIA Driver for macOS
+# NullMoth NVIDIA Driver for macOS (pdlayer fork)
+
+> **Fork notice:** This is a community fork of [nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver) focused on small-BAR1 GPUs (256 MB BAR1, e.g. Turing / GTX 16 series), macOS 26 Tahoe compositor responsiveness, NVK Metal WSI performance, and shader translator compatibility.
+
+### Changes in this fork
+- **Small-BAR1 architecture (`NVRMFB` / `NVAccel`):**
+  - Unmap surface VRAM from the 256 MB BAR1 aperture immediately after zeroing (`debug.nvrmfb_vram_unmap_bar1=1`), moving surface backing to full GPU VRAM (1 GB budget instead of 208 MB BAR1) while preserving RM handle sharing (`NV04_SHARE`), Copy Engine page-off, and zero-copy display flips.
+  - Trim the small-BAR1 scanout reservation floor on 1080p panels from 4K (~32 MB) to 1920×1200 (~9 MB), freeing ~23 MB of BAR1.
+  - Add a runtime-tunable small-surface BAR1 gate (`debug.nvaccel_vm_min_bytes`, default 256 KB; counter `debug.nvaccel_vm_skipped_small`) and keep parked-surface restore compatible with unmapped `kva`.
+  - Coalesce contiguous physical-segment runs in `nv_alloc_pages()`, lazily map/unmap USER aperture, gate verbose NVRM-xnu/quarantine diagnostics behind runtime flags, and support `nvfbceadrop` / unique EDID serials for twin displays.
+- **Metal plugin (`NVMTLDriver`):**
+  - Start the first system-RAM buffer pool block at 4 MB instead of 32 MB (`NVMTL_POOL_MAX` on first allocation, 32 MB for subsequent blocks) to cut startup stalls and RSS in lightweight processes / System Settings extensions.
+  - Add `VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT` to post-copy texture barriers and honor `nvmtl_surfin_ordered_on()` in region/mip uploads.
+  - Auto-enable `schedule-after-publish` (`mode=1`) for Electron/CEF/ANGLE apps to eliminate UI flickering/artifacts during long sessions.
+  - Add BAR1 surface-import budget gating, rounded-class import accounting, parked BAR1 buffer expiry/draining, WindowServer private-image/backing cache controls, deferred host-page uploads with lease tracking, and user-interactive QoS for WindowServer's execution queue.
+- **NVK Metal WSI (`nvk/nvk-metal-wsi.patch`):**
+  - Direct IOSurface presentation worker with late `CAMetalDrawable` acquisition, Copy Engine staging, non-FIFO frame dropping, IOSurface cache, and blit fallback.
+- **Shader translator (`translator/`):**
+  - Accept AIR atomics without the `volatile` flag (`air29_atomic_operands.rs`), lower vector loads through scalar-field struct pointers (`scalar_struct_vector_load.rs`), and cache env-flag lookups with `OnceLock`.
+
+---
 
 A Metal driver for NVIDIA GeForce cards on macOS 15 Sequoia (Intel Macs and OpenCore PCs). It is open source; the
 kernel extensions, the Metal plugin and the shader translator are in this repository. The 1401 app that installs it
