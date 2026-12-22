@@ -19,7 +19,8 @@ Measured on **NVIDIA GeForce GTX 1660 SUPER (TU116-B, 6 GB VRAM, 256 MB non-ReBA
 | `debug.nvrmfb_vram_refused_budget` | `8,346 – 72,911` (up to ~50/sec) | **`0`** |
 | `debug.nvrmfb_vram_refused_rm` | `10 – 153` | **`0`** |
 | 1080p scanout BAR1 reserve (`display_bytes`) | `31.94 MB` (forced 4K floor) | **`9.06 MB`** (`-22.9 MB` BAR1) |
-| `WindowServer` CPU (idle / active desktop) | `53 – 69%` | **`~24 – 26%`** |
+| `WindowServer` CPU (idle / active desktop) | `53 – 69%` | **`~15 – 26%`** |
+| Surface VRAM alloc/free churn (small BAR1) | `~18/s` full BAR1 map + CPU memset + unmap + free | **Reused in-place (`gUnmapPool`, 0 B BAR1)** |
 | System Settings pane RSS (`Sound.appex`) | `110 MB` (32 MB initial pool) | **`46.7 MB`** (4 MB initial pool) |
 | `libvulkan_nouveau.dylib` `dlopen` latency* | `124 – 300 ms` (`2,964` flat-namespace weak imports) | **`4.69 ms`** (`0` flat-namespace imports) |
 | Minecraft native Vulkan (1080p fullscreen) | `~110 – 120 FPS` | **`~200 FPS`** |
@@ -37,6 +38,9 @@ Measured on **NVIDIA GeForce GTX 1660 SUPER (TU116-B, 6 GB VRAM, 256 MB non-ReBA
 | Sysctl | Scope | Default | Description |
 |---|---|---|---|
 | `debug.nvrmfb_vram_unmap_bar1` | `NVRMFB` (RW) | `1` | On small BAR1 (`<= 512 MB`), unmaps surface VRAM from BAR1 immediately after zeroing instead of holding BAR1 for the surface's lifetime. Surfaces stay in full GPU VRAM (1 GB budget) while RM handle sharing (`NV04_SHARE`), Copy Engine page-off, and zero-copy display flips continue working. Set `0` for legacy BAR1-mapped behavior. |
+| `debug.nvrmfb_vram_pool_on` | `NVRMFB` (RW) | `1` | Enables the bounded unmapped-VRAM reuse pool (`32` slots / `64 MiB` GPU VRAM, `0` bytes BAR1, max `16 MiB` per entry) when `unmap_bar1=1`, avoiding repeated `allocateMemory → BAR1 map → CPU memset → unmap → free` churn. Set `0` to disable and drain the pool at runtime. |
+| `debug.nvrmfb_vram_pool_hits` | `NVRMFB` (RO) | — | Total allocations served from the unmapped-VRAM reuse pool. |
+| `debug.nvrmfb_vram_pool_bytes` | `NVRMFB` (RO) | — | GPU VRAM bytes currently held in the unmapped-VRAM reuse pool. |
 | `debug.nvaccel_vm_min_bytes` | `NVAccel` (RW) | `262144` (256 KB) | Minimum surface size allowed into `NVVidMemory::allocPhysical()`. Smaller allocations stay in system RAM. Set `0` to disable the floor. |
 | `debug.nvaccel_vm_skipped_small` | `NVAccel` (RO) | — | Counter of small-surface allocations skipped by `debug.nvaccel_vm_min_bytes`. |
 | `debug.nvaccel_surface_gpu_on` | `NVAccel` (RW) | `1` | Moves WindowServer swap completion waits into the kernel (`NVAccel`) instead of blocking WindowServer's main thread in `waitUntilCompleted`. |
@@ -65,6 +69,7 @@ Measured on **NVIDIA GeForce GTX 1660 SUPER (TU116-B, 6 GB VRAM, 256 MB non-ReBA
 
 - **`kexts/NVRMFB` & `kexts/NVRM`:**
   - Unmap surface VRAM from BAR1 after zeroing on small-BAR1 GPUs (`debug.nvrmfb_vram_unmap_bar1=1`), moving surface budget from 208 MB BAR1 to 1,024 MB GPU VRAM.
+  - Add a bounded unmapped-VRAM reuse pool (`gUnmapPool`, 32 slots / 64 MiB GPU VRAM, 0 bytes BAR1) with `phys` tracking in `NVRMAllocationTable`, drained on framebuffer `stop()` and GPU standby (`debug.nvrmfb_vram_pool_on` / `_hits` / `_bytes`).
   - Trim small-BAR1 scanout floor on 1080p displays from 4K (`31.94 MB`) to `1920×1200` (`9.06 MB`).
   - Add `debug.nvaccel_vm_min_bytes` / `debug.nvaccel_vm_skipped_small` and make `nvAccelRestoreParkedForDirty()` compatible with unmapped `kva`.
   - Coalesce contiguous physical-segment runs in `nv_alloc_pages()`, lazily map/unmap USER aperture, gate verbose NVRM-xnu/quarantine diagnostics behind runtime flags, and support `nvfbceadrop` + unique EDID serials for twin displays.

@@ -3557,6 +3557,7 @@ void NVRMNVDAFramebuffer::scheduleCall(thread_call_t call, uint64_t deadline)
     }
     IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
 }
+static void nvrmUnmapPoolDrain(const struct NvKmsKapiFunctionsTable *kms, struct NvKmsKapiDevice *dev);
 void NVRMNVDAFramebuffer::stop(IOService *provider)
 {
     if (fAudioReady) { fAudioReady->remove(); fAudioReady = nullptr; }
@@ -3596,6 +3597,10 @@ void NVRMNVDAFramebuffer::stop(IOService *provider)
     if (fUserPhys && fKms && fDev && fMem) {
         fKms->unmapMemory(fDev, fMem, NVKMS_KAPI_MAPPING_TYPE_USER, fUserPhys);
         fUserPhys = nullptr;
+    }
+    if (fKms && fDev) {
+        NVRMDisplayGate gate;
+        if (gate.valid()) nvrmUnmapPoolDrain(fKms, fDev);
     }
     if (fBacklight) { nvrmBacklightClearGlobal(fBacklight); fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
     if (fGamma) { IOFree(fGamma, sizeof *fGamma); fGamma = nullptr; fGammaOn = false; }
@@ -4921,6 +4926,38 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_display_bytes, CTLFLAG_RD | CTLFLAG_LO
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_display_aware, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramDisplayAware, 0, "1 = the accel budget reserves the BAR1 the display holds; 0 = the old fixed fraction");
 static int gVramUnmapBar1 = 1;
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_unmap_bar1, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramUnmapBar1, 0, "1 = unmap surface VRAM from BAR1 right after zeroing on small BAR1 (uses full GPU VRAM instead of 256 MB BAR1)");
+// Reuse pool for unmapped surface VRAM (unmapBar1=1 only): avoids 18/s allocateMemory + BAR1 map + CPU memset + unmap + free churn.
+// Entries hold zero BAR1 mappings (kva == nullptr); bounded to 32 slots and 64 MiB of GPU VRAM.
+// Physical address is preserved via gAllocations (NVVidMemory::releaseVram does not populate r->phys).
+enum { kNvrmUnmapPoolSlots = 32 };
+static const NvU64 kNvrmUnmapPoolMaxBytes = 64ull << 20;
+static const NvU64 kNvrmUnmapPoolMaxEntry = 16ull << 20;
+struct NvrmUnmapPoolEntry { struct NvKmsKapiDevice *dev; struct NvKmsKapiMemory *mem; NvU64 phys; NvU64 size; };
+static NvrmUnmapPoolEntry gUnmapPool[kNvrmUnmapPoolSlots];
+static int gUnmapPoolN = 0;
+static volatile SInt64 gUnmapPoolBytes = 0;
+static volatile SInt64 gCntUnmapPoolHit = 0;
+static int gVramPoolOn = 1;
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_pool_on, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramPoolOn, 0, "1 = reuse unmapped surface VRAM allocations (unmapBar1=1)");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_pool_hits, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntUnmapPoolHit, "unmapped-VRAM reuse pool hits");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_pool_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gUnmapPoolBytes, "bytes currently held in unmapped-VRAM reuse pool");
+// Caller must hold NVRMDisplayGate.
+static void nvrmUnmapPoolDrain(const struct NvKmsKapiFunctionsTable *kms, struct NvKmsKapiDevice *dev)
+{
+    if (!kms || !dev || gUnmapPoolN <= 0) return;
+    int i = 0;
+    while (i < gUnmapPoolN) {
+        if (gUnmapPool[i].dev == dev) {
+            struct NvKmsKapiMemory *pm = gUnmapPool[i].mem;
+            const NvU64 sz = gUnmapPool[i].size;
+            gUnmapPool[i] = gUnmapPool[--gUnmapPoolN];
+            OSAddAtomic64(-(SInt64)sz, &gUnmapPoolBytes);
+            kms->freeMemory(dev, pm);
+        } else {
+            i++;
+        }
+    }
+}
 static struct NVRMVramRequest gVramTest[256]; static int gVramTestN; static int gVramTestMode;
 static int nvrmfb_vramtest_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -5000,6 +5037,9 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmap_bar1);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pool_on);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pool_hits);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pool_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_n); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_max);
@@ -5034,10 +5074,6 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     before = OSAddAtomic64((SInt64)want, &gVramMappedBytes) + gVramParkedBytes;
     if (before + (SInt64)want > budget) {
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
-        // A full 256 MB window is refused thousands of times in a session (one size, retried every frame: 1,413 lines in
-        // one user log), and each line costs a kernel log write on the path that is already out of room. Log the first
-        // eight, then every 256th with the running count, and say once who holds the window: grants against releases
-        // tell a working set from a leak.
         static volatile SInt32 refused = 0;
         const SInt32 nRefused = OSIncrementAtomic(&refused) + 1;
         OSAddAtomic64(1, &gCntRefusedBudget);
@@ -5052,6 +5088,32 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                   (long long)gVramMappedBytes, (long long)gVramParkedBytes, gNParkedForever, (long long)gVramDisplayBytes,
                   (long long)budget, (unsigned long long)fBarLen);
         return false;
+    }
+
+    // Fast path for unmapped surface VRAM: reuse an exact-size allocation without BAR1 map/zero/unmap.
+    if (gVramPoolOn && unmapBar1 && want <= kNvrmUnmapPoolMaxEntry && gUnmapPoolN > 0) {
+        for (int i = gUnmapPoolN - 1; i >= 0; i--) {
+            if (gUnmapPool[i].dev != fDev || gUnmapPool[i].size != want || !gUnmapPool[i].phys) continue;
+            struct NvKmsKapiMemory *pm = gUnmapPool[i].mem;
+            const NvU64 pp = gUnmapPool[i].phys;
+            OSAddAtomic64(-(SInt64)want, &gUnmapPoolBytes);
+            gUnmapPool[i] = gUnmapPool[--gUnmapPoolN];
+            const UInt64 allocationCookie = gAllocations.insert(pm, want, pp);
+            if (!allocationCookie) {
+                fKms->freeMemory(fDev, pm);
+                OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+                return false;
+            }
+            r->allocationCookie = allocationCookie;
+            advanceFlipEpoch();
+            r->handle = pm; r->kva = nullptr; r->phys = (unsigned long long)pp;
+            r->actualSize = (unsigned long long)want;
+            r->mappedTotal = (unsigned long long)(before + (SInt64)want);
+            fVramGrants++;
+            OSAddAtomic64(1, &gCntGrant); OSAddAtomic64((SInt64)want, &gCntGrantBytes);
+            OSAddAtomic64(1, &gCntUnmapPoolHit);
+            return true;
+        }
     }
 
     for (int attempt = 0; attempt < 8 && !mem; attempt++) {
@@ -5195,7 +5257,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         kva = nullptr;
     }
 
-    const UInt64 allocationCookie = gAllocations.insert(mem, want);
+    const UInt64 allocationCookie = gAllocations.insert(mem, want, phys);
     if (!allocationCookie) {
         if (!unmapBar1 && fBar1Base && phys >= fBar1Base) nvrmHolesRemove(&gVramHoles, phys - fBar1Base, want);
         if (kva) fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
@@ -5220,13 +5282,27 @@ bool NVRMNVDAFramebuffer::vramRelease(struct NVRMVramRequest *r)
     NVRMDisplayGate gate; if (!gate.valid()) return false;
     struct NvKmsKapiMemory *mem = (struct NvKmsKapiMemory *)r->handle;
     if (!mem || !fKms || !fDev) return false;
-    if (!gAllocations.remove(mem, r->allocationCookie)) return false;
+    unsigned long long savedPhys = 0;
+    if (!gAllocations.remove(mem, r->allocationCookie, &savedPhys)) return false;
     advanceFlipEpoch();   // every cached surface made before this free stops matching (see gFlipEpoch)
     if (r->kva) {
         fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, r->kva);
         if (fBar1Base && r->phys >= fBar1Base && r->actualSize) nvrmHolesRemove(&gVramHoles, r->phys - fBar1Base, r->actualSize);
+        fKms->freeMemory(fDev, mem);
+    } else if (gVramPoolOn && gVramUnmapBar1 && fBarLen && fBarLen <= (512ull << 20) &&
+               savedPhys && r->actualSize && r->actualSize <= kNvrmUnmapPoolMaxEntry &&
+               gUnmapPoolN < kNvrmUnmapPoolSlots &&
+               (NvU64)gUnmapPoolBytes + r->actualSize <= kNvrmUnmapPoolMaxBytes) {
+        gUnmapPool[gUnmapPoolN].dev  = fDev;
+        gUnmapPool[gUnmapPoolN].mem  = mem;
+        gUnmapPool[gUnmapPoolN].phys = savedPhys;
+        gUnmapPool[gUnmapPoolN].size = r->actualSize;
+        gUnmapPoolN++;
+        OSAddAtomic64((SInt64)r->actualSize, &gUnmapPoolBytes);
+    } else {
+        if (!gVramPoolOn && gUnmapPoolN > 0) nvrmUnmapPoolDrain(fKms, fDev);
+        fKms->freeMemory(fDev, mem);
     }
-    fKms->freeMemory(fDev, mem);
     if (r->actualSize) OSAddAtomic64(-(SInt64)r->actualSize, &gVramMappedBytes);
     OSAddAtomic64(1, &gCntRelease); OSAddAtomic64((SInt64)r->actualSize, &gCntReleaseBytes);
     r->handle = nullptr; r->kva = nullptr; r->phys = 0; r->actualSize = 0; r->allocationCookie = 0;
@@ -5243,6 +5319,10 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         if (st == 0) {
             if (fModeSet && fSurf) fHeadSlept = true;   // nvKmsSuspend shuts every head down
             fSysSlept = true;                            // the next power-on is a system wake (familyDidWake)
+            if (fKms && fDev) {
+                NVRMDisplayGate gate;
+                if (gate.valid()) nvrmUnmapPoolDrain(fKms, fDev);
+            }
             FBLOG("GPU going to standby: head %u off with it", fHead);
         } else if (st == 1) {
             if (fGpuWake) scheduleCall(fGpuWake, 0);
